@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "flaky-backend",
+      "name": "Flaky backend (500, 500, then success)",
+      "description": "Catalogue API fails with HTTP 500 twice, then the real backend answers. Check retry count/backoff, error messaging, and that recovery is clean with no duplicate requests. Toggle the scenario off/on to reset the sequence. Edit host_contains/path_contains to match your API.",
+      "enabled": true
+    }
+  ],
+  "rules": [
+    {
+      "id": "flaky-catalogue-sequence",
+      "name": "Catalogue 500 x2 then pass",
+      "enabled": true,
+      "priority": 100,
+      "scenario_id": "flaky-backend",
+      "delay_ms": 0,
+      "match": {
+        "methods": [
+          "GET"
+        ],
+        "host_contains": "api.example.com",
+        "path_contains": "/catalogue"
+      },
+      "action": {
+        "type": "sequence",
+        "steps": [
+          {
+            "type": "replace_response",
+            "status": 500,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body": "{\"error\": \"internal_server_error\", \"message\": \"Simulated flaky backend (1 of 2)\"}"
+          },
+          {
+            "type": "replace_response",
+            "status": 500,
+            "headers": {
+              "Content-Type": "application/json"
+            },
+            "body": "{\"error\": \"internal_server_error\", \"message\": \"Simulated flaky backend (2 of 2)\"}"
+          },
+          {
+            "type": "pass"
+          }
+        ]
+      }
+    }
+  ]
+}

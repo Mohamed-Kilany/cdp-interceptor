@@ -1,0 +1,600 @@
+{
+  "$defs": {
+    "action": {
+      "description": "Tagged by type. Request stage: pass, modify_request, redirect, replace_response, local_file, local_directory, remote_map, fail. Response stage: modify_response, patch_json, set_status, set_headers. pipeline combines one of each; sequence steps through actions per hit.",
+      "properties": {
+        "base_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dir": {
+          "type": "string"
+        },
+        "error_reason": {
+          "default": "Failed",
+          "type": "string"
+        },
+        "fallback": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "pass_original",
+            "local"
+          ]
+        },
+        "fallback_body": {
+          "type": "string"
+        },
+        "fallback_status": {
+          "default": 502,
+          "type": "integer"
+        },
+        "find_replace": {
+          "items": {
+            "$ref": "#/$defs/findReplace"
+          },
+          "type": "array"
+        },
+        "forward_body": {
+          "default": true,
+          "type": "boolean"
+        },
+        "forward_headers": {
+          "default": true,
+          "type": "boolean"
+        },
+        "forward_method": {
+          "default": true,
+          "type": "boolean"
+        },
+        "header_ops": {
+          "items": {
+            "$ref": "#/$defs/headerOp"
+          },
+          "type": "array"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "method": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ops": {
+          "items": {
+            "$ref": "#/$defs/patchOp"
+          },
+          "type": "array"
+        },
+        "patch_ops": {
+          "items": {
+            "$ref": "#/$defs/patchOp"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "remove": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "remove_headers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "remove_query": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/action"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/action"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "set_query": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "status": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/action"
+          },
+          "type": "array"
+        },
+        "template": {
+          "default": false,
+          "type": "boolean"
+        },
+        "timeout_ms": {
+          "default": 10000,
+          "type": "integer"
+        },
+        "type": {
+          "enum": [
+            "pass",
+            "modify_request",
+            "redirect",
+            "replace_response",
+            "patch_json",
+            "set_status",
+            "set_headers",
+            "modify_response",
+            "local_file",
+            "local_directory",
+            "remote_map",
+            "fail",
+            "pipeline",
+            "sequence"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url_template": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "cutoff": {
+      "description": "Interception budget/scheduling. All limits combine.",
+      "properties": {
+        "every_nth": {
+          "default": 0,
+          "type": "integer"
+        },
+        "max_hits": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "probability_percent": {
+          "default": 100,
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skip_first": {
+          "default": 0,
+          "type": "integer"
+        },
+        "ttl_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "findReplace": {
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "find": {
+          "type": "string"
+        },
+        "regex": {
+          "default": false,
+          "type": "boolean"
+        },
+        "replace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "find"
+      ],
+      "type": "object"
+    },
+    "headerMatcher": {
+      "properties": {
+        "mode": {
+          "default": "contains",
+          "enum": [
+            "contains",
+            "exact",
+            "regex",
+            "any"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "headerOp": {
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "op": {
+          "default": "set",
+          "enum": [
+            "set",
+            "remove"
+          ]
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "matcher": {
+      "description": "All fields optional; every non-empty field must match (AND). Query parameter order is ignored.",
+      "properties": {
+        "body_contains": {
+          "type": "string"
+        },
+        "body_regex": {
+          "type": "string"
+        },
+        "content_type_contains": {
+          "type": "string"
+        },
+        "graphql_operation": {
+          "type": "string"
+        },
+        "header_matchers": {
+          "items": {
+            "$ref": "#/$defs/headerMatcher"
+          },
+          "type": "array"
+        },
+        "header_name": {
+          "type": "string"
+        },
+        "header_value_contains": {
+          "type": "string"
+        },
+        "host_contains": {
+          "type": "string"
+        },
+        "host_glob": {
+          "examples": [
+            "*.example.com"
+          ],
+          "type": "string"
+        },
+        "methods": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path_contains": {
+          "type": "string"
+        },
+        "path_glob": {
+          "examples": [
+            "/api/v*/users/*"
+          ],
+          "type": "string"
+        },
+        "query_contains": {
+          "type": "string"
+        },
+        "query_ignore": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "query_mode": {
+          "default": "subset",
+          "enum": [
+            "subset",
+            "exact"
+          ]
+        },
+        "query_params": {
+          "items": {
+            "$ref": "#/$defs/queryParam"
+          },
+          "type": "array"
+        },
+        "resource_types": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "response_status_classes": {
+          "examples": [
+            [
+              5
+            ],
+            [
+              "5xx"
+            ]
+          ],
+          "items": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "type": "array"
+        },
+        "response_statuses": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "url_regex": {
+          "description": "Named groups become {{capture.name}}",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "patchOp": {
+      "properties": {
+        "op": {
+          "enum": [
+            "set",
+            "remove",
+            "merge",
+            "append",
+            "rename"
+          ]
+        },
+        "path": {
+          "description": "$.items[*].price, $.items[-1], $",
+          "type": "string"
+        },
+        "value": {}
+      },
+      "required": [
+        "op",
+        "path"
+      ],
+      "type": "object"
+    },
+    "queryParam": {
+      "properties": {
+        "mode": {
+          "default": "exact",
+          "enum": [
+            "exact",
+            "contains",
+            "regex",
+            "any"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "rule": {
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/action"
+        },
+        "break_limit": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cutoff": {
+          "$ref": "#/$defs/cutoff"
+        },
+        "delay_jitter_ms": {
+          "default": 0,
+          "type": "integer"
+        },
+        "delay_ms": {
+          "default": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "match": {
+          "$ref": "#/$defs/matcher"
+        },
+        "mode": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "breakpoint_request",
+            "breakpoint_response",
+            "breakpoint_both"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "default": 100,
+          "description": "Lower runs first",
+          "type": "integer"
+        },
+        "scenario_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "script": {
+          "type": "string",
+          "default": "",
+          "description": "Sandboxed Rhai transform; see docs/rules.md. Never auto-run from imports."
+        },
+        "script_enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "script_stage": {
+          "type": "string",
+          "default": "response",
+          "enum": [
+            "request",
+            "response",
+            "both"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "action"
+      ],
+      "type": "object"
+    },
+    "scenario": {
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://github.com/Mohamed-Kilany/CDPInterceptor/blob/master/docs/rules.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "rules": {
+      "items": {
+        "$ref": "#/$defs/rule"
+      },
+      "type": "array"
+    },
+    "scenarios": {
+      "items": {
+        "$ref": "#/$defs/scenario"
+      },
+      "type": "array"
+    },
+    "version": {
+      "default": 3,
+      "enum": [
+        1,
+        2,
+        3
+      ],
+      "type": "integer"
+    }
+  },
+  "title": "CDPInterceptor rules and scenarios",
+  "type": "object"
+}

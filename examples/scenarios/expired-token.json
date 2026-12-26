@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "expired-token",
+      "name": "Expired token (401)",
+      "description": "Authenticated API calls return HTTP 401 as if the access token had expired. Check the token-refresh flow, redirect to login, and that the app does not loop retrying. No real token is embedded; only the 401 response is mocked. Edit host_contains/path_contains and the error body to match your API.",
+      "enabled": true
+    }
+  ],
+  "rules": [
+    {
+      "id": "expired-token-401",
+      "name": "401 on authenticated API calls",
+      "enabled": true,
+      "priority": 100,
+      "scenario_id": "expired-token",
+      "delay_ms": 0,
+      "match": {
+        "methods": [],
+        "host_contains": "api.example.com",
+        "path_contains": "/"
+      },
+      "action": {
+        "type": "replace_response",
+        "status": 401,
+        "headers": {
+          "Content-Type": "application/json",
+          "WWW-Authenticate": "Bearer error=\"invalid_token\", error_description=\"The access token expired\""
+        },
+        "body": "{\"error\": \"invalid_token\", \"error_description\": \"The access token expired\"}"
+      }
+    }
+  ]
+}

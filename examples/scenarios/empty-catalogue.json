@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "empty-catalogue",
+      "name": "Empty catalogue",
+      "description": "Catalogue API returns an empty list. Check the app's empty-state UI: no infinite spinner, no crash, sensible message and retry/refresh affordance. Edit host_contains/path_contains to match your API.",
+      "enabled": true
+    }
+  ],
+  "rules": [
+    {
+      "id": "empty-catalogue-list",
+      "name": "Empty catalogue list",
+      "enabled": true,
+      "priority": 100,
+      "scenario_id": "empty-catalogue",
+      "delay_ms": 0,
+      "match": {
+        "methods": [
+          "GET"
+        ],
+        "host_contains": "api.example.com",
+        "path_contains": "/catalogue"
+      },
+      "action": {
+        "type": "replace_response",
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"items\": [], \"total\": 0}"
+      }
+    }
+  ]
+}

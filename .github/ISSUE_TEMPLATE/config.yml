@@ -1,0 +1,12 @@
+# Issue template chooser configuration.
+# Blank issues are disabled so reports arrive with the details we need
+# (environment, device, steps). Security issues go through private
+# reporting — see SECURITY.md; do not post vulnerability details publicly.
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability (private)
+    url: https://github.com/Mohamed-Kilany/CDPInterceptor/security/advisories/new
+    about: Report a security issue privately. Please do not open a public issue for vulnerabilities.
+  - name: Setup guides & docs
+    url: https://github.com/Mohamed-Kilany/CDPInterceptor/tree/main/docs
+    about: webOS/Tizen setup, rules reference, and the compatibility matrix — check here first.
