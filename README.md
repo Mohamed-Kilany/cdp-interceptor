@@ -321,9 +321,13 @@ Bug reports, device reports, docs fixes, and code are all welcome — especially
 
 Found a security issue? Please don't open a public issue — see [SECURITY.md](SECURITY.md).
 
-## Code signing
+## Unsigned binaries
 
-Windows releases are Authenticode-signed through SignPath Foundation so SmartScreen and corporate antivirus agents can verify the publisher. Free code signing provided by SignPath.io, certificate by SignPath Foundation. Only binaries built by this repository's release workflow from tagged source are signed, and every signing request needs approval by the named approver. Details and setup: [docs/signing.md](docs/signing.md).
+Release binaries are **unsigned**. Windows SmartScreen and corporate
+antivirus agents may warn about a newly encountered program; that is
+expected for an unsigned open-source binary. Verify the SHA256 checksum
+published next to each archive, or build from source with
+`cargo build --release`.
 
 ## Licence
 

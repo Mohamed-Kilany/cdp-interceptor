@@ -3,6 +3,13 @@
 Started 2026-12-26. Local build only; nothing is pushed anywhere. Kilany will restore
 `Mohamed-Kilany/CDPInterceptor` access once the Linux build is verified.
 
+## SignPath removed (2026-12-27)
+Kilany confirmed SignPath is removed. Deleted the sign-windows job and all
+signing wiring from release.yml (releases publish unsigned archives with
+SHA256 checksums), removed the code-signing policy/attribution from README
+(replaced with an honest unsigned-binaries note), and deleted docs/signing.md.
+No dangling references; grep for the removed service is clean.
+
 ## v0.5.1 — UI density rework (2026-12-27)
 Kilany reviewed v0.5.0 screenshots: too crowded, slogans/subtitles/explanations
 everywhere, oversized side navigation, too much space. Reworked to a 56px
