@@ -22,6 +22,7 @@ async fn setup(
     let sim = Simulator::start(SimulatorConfig {
         flavour: flavour.into(),
         legacy_only: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -40,6 +41,7 @@ async fn local_browser_attach_tabs_and_controls() {
     let sim = Simulator::start(SimulatorConfig {
         flavour: "chromium".into(),
         legacy_only: false,
+        ..Default::default()
     })
     .await
     .unwrap();

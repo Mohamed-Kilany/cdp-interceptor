@@ -11,7 +11,7 @@ Full, honest comparison with Charles Proxy and mitmproxy — including where the
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
 [![Status: Early development](https://img.shields.io/badge/status-early%20development-yellow.svg)](#status)
 
-> **Status: early development.** CDPInterceptor is being built in the open. The design, rule format, and docs in this repository describe where it is heading; not every feature below is released yet, and there may not be a downloadable build yet. Watch / star the repo, try the simulator when it lands, and please report what works (and what doesn't) on real TVs — see [docs/compatibility.md](docs/compatibility.md).
+> **Status: early development.** CDPInterceptor is being built in the open. The design, rule format, and docs in this repository describe where it is heading; not every feature below is released yet, and there may not be a downloadable build yet. Watch / star the repo, please report what works (and what doesn't) on real TVs — see [docs/compatibility.md](docs/compatibility.md).
 
 ---
 
@@ -42,6 +42,18 @@ CDPInterceptor takes a different route. TV web apps run on Chromium-based engine
 So CDPInterceptor connects over CDP and gives you **request breakpoints and response mocking with no proxy and no CA certificate** — because it never decrypts TLS in the middle; it works inside the app's own debugging channel, after the browser engine has already handled HTTPS.
 
 And it is **one self-contained binary**: the web GUI is embedded, and the webOS and Tizen connection logic is implemented in-process (see [How it works](#how-it-works)). No Node.js. No `ares` CLI. No Tizen Studio. Download, run, connect.
+
+## Quick start (TV package flow, v0.4)
+
+Run the binary, open the GUI (port 60000), add your TV once (IP +
+Developer Mode passphrase for LG), then **drop your `.ipk` (webOS) or
+`.wgt` (Tizen)** onto the Home screen. CDPInterceptor reads the app ID
+from the package, checks whether it is installed, installs it if not
+(Tizen: re-signs for your TV's DUID with your imported Samsung profile),
+launches it in inspect/debug mode and connects — live traffic follows.
+Saved TVs, passphrases and Tizen profiles live in
+`~/.cdp-interceptor` (`%USERPROFILE%\.cdp-interceptor` on Windows),
+local only. No Node, no ares CLI, no Tizen Studio.
 
 ## Features
 
@@ -101,7 +113,7 @@ And it is **one self-contained binary**: the web GUI is embedded, and the webOS 
   Node.js, `ares` CLI or Tizen Studio needed at any point.
 - **Embedded web GUI + CLI/headless mode** — one self-contained binary;
   GUI on loopback with a per-run token, headless mode for automation.
-- **Built-in simulator** — a simulated TV for demos and end-to-end tests.
+- **Built-in simulator (debug only)** — hidden from the UI; enabled only with `--simulator` or `CDP_INTERCEPTOR_SIMULATOR=1` for development and end-to-end tests.
 - **Local-first & private** — no account, no cloud, no telemetry; secrets
   redacted in logs and exports. See [SECURITY.md](SECURITY.md).
 
@@ -119,7 +131,7 @@ And it is **one self-contained binary**: the web GUI is embedded, and the webOS 
    It prints a local URL (loopback, with a per-run token), for example:
 
    ```text
-   CDPInterceptor GUI: http://127.0.0.1:8765/?token=<per-run-token>
+   CDPInterceptor GUI: http://127.0.0.1:60000/?token=<per-run-token>
    ```
 
 3. **Open that URL** in your browser. Keep the terminal open while you test; `Ctrl+C` stops everything.

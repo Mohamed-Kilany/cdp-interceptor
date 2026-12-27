@@ -1,10 +1,14 @@
 //! Simulated smart TV: a fake CDP endpoint for E2E tests and demos.
 //!
 //! Speaks enough CDP to exercise CDPInterceptor end to end: `/json/list`
-//! discovery, `Browser.getVersion`, `Fetch.enable` with request/response
-//! stage `Fetch.requestPaused`, `Fetch.getResponseBody`, continue/fulfill/
-//! fail, and a legacy mode where Fetch is unavailable and
-//! `Network.requestIntercepted` is used instead (old TV engines).
+//! discovery, `Browser.getVersion`, `Network.enable` with
+//! `Network.requestWillBeSent`/`responseReceived`/`loadingFinished` events
+//! (plus `Network.getResponseBody`), `Fetch.enable` with request/response
+//! stage `Fetch.requestPaused` when patterns match, `Fetch.getResponseBody`,
+//! continue/fulfill/fail, and a legacy mode where Fetch is unavailable and
+//! `Network.requestIntercepted` is used instead (old TV engines). With no
+//! interception enabled the scripted calls still run and are merely
+//! observed via Network events, like a real TV with the default rule set.
 //! The simulated app makes scripted backend calls; what it finally receives
 //! is recorded so tests can assert on it.
 
@@ -22,6 +26,13 @@ use tokio_tungstenite::tungstenite::Message;
 pub struct SimulatorConfig {
     pub flavour: String,
     pub legacy_only: bool,
+    /// v0.4.4: `Fetch.enable` returns ok but `Fetch.requestPaused` is
+    /// never emitted (the LG 2022 / webOS 4.6 silent-Fetch behaviour);
+    /// legacy Network interception still works.
+    pub fetch_silent: bool,
+    /// Report this Chrome major in Browser.getVersion / user agent
+    /// (e.g. 53 for webOS 4.6) instead of the flavour default.
+    pub chrome_major: Option<u32>,
 }
 
 impl Default for SimulatorConfig {
@@ -29,6 +40,8 @@ impl Default for SimulatorConfig {
         Self {
             flavour: "webos".into(),
             legacy_only: false,
+            fetch_silent: false,
+            chrome_major: None,
         }
     }
 }
@@ -48,9 +61,12 @@ pub struct AppOutcome {
 #[derive(Debug, Default)]
 struct SimState {
     outcomes: Vec<AppOutcome>,
+    network_enabled: bool,
     fetch_enabled: bool,
     legacy_enabled: bool,
     patterns: Vec<Value>,
+    legacy_patterns: Vec<Value>,
+    response_bodies: std::collections::HashMap<String, String>,
     run_requested: bool,
     custom_calls: std::collections::VecDeque<(String, String, Option<String>)>,
     connected: bool,
@@ -161,6 +177,9 @@ fn backend_with(
             .to_string(),
         );
     }
+    if url.contains("/identity-v2/v2/login/codes/") {
+        return (200, r#"{"code":"real-code","status":"ok"}"#.into());
+    }
     if url.contains("/api/unavailable") {
         return (503, r#"{"error":"unavailable"}"#.into());
     }
@@ -224,12 +243,29 @@ fn scripted_calls() -> Vec<(String, String, Option<String>)> {
     ]
 }
 
-fn browser_product(flavour: &str) -> String {
-    match flavour {
+fn browser_product(config: &SimulatorConfig) -> String {
+    if let Some(major) = config.chrome_major {
+        return format!("Chrome/{major}.0.2785.0 (simulated {})", config.flavour);
+    }
+    match config.flavour.as_str() {
         "tizen" => "Chrome/120.0.6099.0 (simulated Tizen)".into(),
         "chromium" => "Chrome/131.0.6778.0 (simulated Chromium)".into(),
         _ => "Chrome/108.0.5359.0 (simulated webOS)".into(),
     }
+}
+
+fn user_agent(config: &SimulatorConfig) -> String {
+    let major = config
+        .chrome_major
+        .unwrap_or(match config.flavour.as_str() {
+            "tizen" => 120,
+            "chromium" => 131,
+            _ => 108,
+        });
+    format!(
+        "Mozilla/5.0 (SMART-TV; Linux; Tizen) AppleWebKit/537.36 Chrome/{major}.0.2785.0 Safari/537.36 SimulatedTV/1.0 {}",
+        config.flavour
+    )
 }
 
 async fn handle_connection(
@@ -287,7 +323,7 @@ async fn handle_connection(
         (
             200,
             json!({
-                "Browser": browser_product(&config.flavour),
+                "Browser": browser_product(&config),
                 "Protocol-Version": "1.3",
                 "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/sim")
             })
@@ -302,6 +338,7 @@ async fn handle_connection(
             200,
             json!({
                 "connected": s.connected,
+                "network_enabled": s.network_enabled,
                 "fetch_enabled": s.fetch_enabled,
                 "legacy_enabled": s.legacy_enabled,
                 "outcomes": s.outcomes,
@@ -354,10 +391,43 @@ async fn handle_command(
             {"targetId": "sim-2", "type": "page", "title": "Second tab (simulated)", "url": "https://tv.example.com/settings"}
         ]}}),
         "Browser.getVersion" => json!({"id": id, "result": {
-            "product": browser_product(&config.flavour),
+            "product": browser_product(config),
             "protocolVersion": "1.3",
-            "userAgent": format!("SimulatedTV/1.0 {}", config.flavour),
+            "userAgent": user_agent(config),
         }}),
+        "Runtime.evaluate" => {
+            let expression = params
+                .get("expression")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if expression.contains("navigator.userAgent") {
+                json!({"id": id, "result": {"result": {
+                    "type": "string", "value": user_agent(config)
+                }}})
+            } else {
+                json!({"id": id, "result": {"result": {"type": "undefined"}}})
+            }
+        }
+        "Network.getResponseBodyForInterception" => {
+            let interception_id = params
+                .get("interceptionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match state
+                .lock()
+                .expect("sim lock")
+                .response_bodies
+                .get(interception_id)
+                .cloned()
+            {
+                Some(body) => {
+                    json!({"id": id, "result": {"body": body, "base64Encoded": false}})
+                }
+                None => json!({"id": id, "error": {
+                    "code": -32000, "message": "No resource with given identifier found"
+                }}),
+            }
+        }
         "Fetch.enable" => {
             if config.legacy_only {
                 json!({"id": id, "error": {"code": -32601, "message": "'Fetch.enable' wasn't found"}})
@@ -373,16 +443,47 @@ async fn handle_command(
             }
         }
         "Fetch.disable" => {
-            state.lock().expect("sim lock").fetch_enabled = false;
+            let mut s = state.lock().expect("sim lock");
+            s.fetch_enabled = false;
+            s.patterns.clear();
             json!({"id": id, "result": {}})
+        }
+        "Network.enable" => {
+            state.lock().expect("sim lock").network_enabled = true;
+            json!({"id": id, "result": {}})
+        }
+        "Network.disable" => {
+            state.lock().expect("sim lock").network_enabled = false;
+            json!({"id": id, "result": {}})
+        }
+        "Network.getResponseBody" => {
+            let request_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match state
+                .lock()
+                .expect("sim lock")
+                .response_bodies
+                .get(request_id)
+                .cloned()
+            {
+                Some(body) => {
+                    json!({"id": id, "result": {"body": body, "base64Encoded": false}})
+                }
+                None => json!({"id": id, "error": {
+                    "code": -32000, "message": "No resource with given identifier found"
+                }}),
+            }
         }
         "Network.setRequestInterception" => {
             let mut s = state.lock().expect("sim lock");
-            s.legacy_enabled = params
+            s.legacy_patterns = params
                 .get("patterns")
                 .and_then(|p| p.as_array())
-                .map(|a| !a.is_empty())
-                .unwrap_or(false);
+                .cloned()
+                .unwrap_or_default();
+            s.legacy_enabled = !s.legacy_patterns.is_empty();
             json!({"id": id, "result": {}})
         }
         _ => json!({"id": id, "result": {}}),
@@ -399,7 +500,9 @@ async fn handle_ws(stream: TcpStream, state: Arc<Mutex<SimState>>, config: Simul
     loop {
         let (run, custom) = {
             let mut s = state.lock().expect("sim lock");
-            let ready = s.fetch_enabled || s.legacy_enabled;
+            // Calls run as soon as the Network domain is on, even with no
+            // interception at all (the default rule set on a real TV).
+            let ready = s.network_enabled || s.fetch_enabled || s.legacy_enabled;
             let run = s.run_requested && ready;
             if run {
                 s.run_requested = false;
@@ -522,6 +625,7 @@ fn pattern_matches(patterns: &[Value], url: &str, stage: &str) -> bool {
         let pattern = p.get("urlPattern").and_then(|v| v.as_str()).unwrap_or("*");
         let pstage = p
             .get("requestStage")
+            .or_else(|| p.get("interceptionStage"))
             .and_then(|v| v.as_str())
             .unwrap_or("Request");
         if pstage != stage {
@@ -566,6 +670,131 @@ fn fulfilled_outcome(method: &str, url: &str, params: &Value) -> AppOutcome {
     }
 }
 
+fn network_timestamp() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+async fn emit_request_will_be_sent(
+    ws: &mut WsStream,
+    request_id: &str,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<&str>,
+) {
+    send_json(
+        ws,
+        json!({"method": "Network.requestWillBeSent", "params": {
+            "requestId": request_id,
+            "loaderId": "sim-loader",
+            "documentURL": "https://tv.example.com/app",
+            "request": {"url": url, "method": method, "headers": headers, "postData": body},
+            "timestamp": network_timestamp(),
+            "type": "Fetch",
+        }}),
+    )
+    .await;
+}
+
+async fn emit_response_received(
+    ws: &mut WsStream,
+    state: &Arc<Mutex<SimState>>,
+    request_id: &str,
+    url: &str,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    body: &str,
+) {
+    state
+        .lock()
+        .expect("sim lock")
+        .response_bodies
+        .insert(request_id.to_owned(), body.to_owned());
+    send_json(
+        ws,
+        json!({"method": "Network.responseReceived", "params": {
+            "requestId": request_id,
+            "loaderId": "sim-loader",
+            "timestamp": network_timestamp(),
+            "type": "Fetch",
+            "response": {
+                "url": url, "status": status, "statusText": "",
+                "headers": headers, "mimeType": "application/json",
+            },
+        }}),
+    )
+    .await;
+}
+
+async fn emit_loading_finished(ws: &mut WsStream, request_id: &str, body: &str) {
+    send_json(
+        ws,
+        json!({"method": "Network.loadingFinished", "params": {
+            "requestId": request_id,
+            "timestamp": network_timestamp(),
+            "encodedDataLength": body.len(),
+        }}),
+    )
+    .await;
+}
+
+async fn emit_loading_failed(ws: &mut WsStream, request_id: &str, error: &str) {
+    send_json(
+        ws,
+        json!({"method": "Network.loadingFailed", "params": {
+            "requestId": request_id,
+            "timestamp": network_timestamp(),
+            "type": "Fetch",
+            "errorText": error,
+        }}),
+    )
+    .await;
+}
+
+fn backend_response_headers(body: &str) -> BTreeMap<String, String> {
+    [
+        ("content-type".into(), "application/json".into()),
+        ("content-length".into(), body.len().to_string()),
+        (
+            "set-cookie".into(),
+            "session=sim-session; Path=/; HttpOnly".into(),
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+
+fn raw_outcome(method: &str, url: &str, raw_b64: &str) -> AppOutcome {
+    let decoded = BASE64.decode(raw_b64).unwrap_or_default();
+    let text = String::from_utf8_lossy(&decoded).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    let (head, body) = match text.split_once("\r\n\r\n") {
+        Some((head, body)) => (head.to_owned(), Some(body.to_owned())),
+        None => (text.clone(), None),
+    };
+    let headers = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    AppOutcome {
+        method: method.into(),
+        url: url.into(),
+        kind: "response".into(),
+        status,
+        body,
+        error: None,
+        headers,
+    }
+}
+
 async fn simulate_call(
     ws: &mut WsStream,
     state: &Arc<Mutex<SimState>>,
@@ -576,9 +805,15 @@ async fn simulate_call(
     body: Option<&str>,
 ) -> Option<AppOutcome> {
     let request_id = format!("sim-req-{counter}");
-    let (legacy, patterns) = {
+    let (network_enabled, fetch_enabled, legacy, patterns, legacy_patterns) = {
         let s = state.lock().expect("sim lock");
-        (s.legacy_enabled && !s.fetch_enabled, s.patterns.clone())
+        (
+            s.network_enabled,
+            s.fetch_enabled,
+            s.legacy_enabled && (!s.fetch_enabled || config.fetch_silent),
+            s.patterns.clone(),
+            s.legacy_patterns.clone(),
+        )
     };
     let headers: BTreeMap<String, String> = [
         ("authorization".into(), "Bearer app-token".into()),
@@ -587,55 +822,158 @@ async fn simulate_call(
     .into_iter()
     .collect();
 
-    if legacy {
-        send_json(
-            ws,
-            json!({"method": "Network.requestIntercepted", "params": {
-                "interceptionId": request_id,
-                "request": {"method": method, "url": url, "headers": headers, "postData": body},
-                "resourceType": "Fetch",
-                "isNavigationRequest": false
-            }}),
-        )
-        .await;
-        let (_, params) = wait_resolution(ws, state, config, |_, _| None).await?;
+    if network_enabled {
+        emit_request_will_be_sent(ws, &request_id, method, url, &headers, body).await;
+    }
+
+    if legacy
+        && (pattern_matches(&legacy_patterns, url, "Request")
+            || pattern_matches(&legacy_patterns, url, "HeadersReceived"))
+    {
+        let mut params = json!({});
+        if pattern_matches(&legacy_patterns, url, "Request") {
+            send_json(
+                ws,
+                json!({"method": "Network.requestIntercepted", "params": {
+                    "interceptionId": request_id,
+                    "request": {"method": method, "url": url, "headers": headers, "postData": body},
+                    "resourceType": "Fetch",
+                    "isNavigationRequest": false
+                }}),
+            )
+            .await;
+            let (_, resolution_params) = wait_resolution(ws, state, config, |_, _| None).await?;
+            params = resolution_params;
+        }
         if let Some(error) = params.get("errorReason").and_then(|v| v.as_str()) {
+            let error = error.to_owned();
+            if network_enabled {
+                emit_loading_failed(ws, &request_id, &error).await;
+            }
             return Some(AppOutcome {
                 method: method.into(),
                 url: url.into(),
                 kind: "error".into(),
                 status: None,
                 body: None,
-                error: Some(error.into()),
+                error: Some(error),
                 headers: BTreeMap::new(),
             });
         }
         if let Some(raw) = params.get("rawResponse").and_then(|v| v.as_str()) {
-            let decoded = BASE64.decode(raw).unwrap_or_default();
-            let text = String::from_utf8_lossy(&decoded).into_owned();
-            let status = text
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u16>().ok());
-            let body = text.split("\r\n\r\n").nth(1).map(str::to_owned);
-            return Some(AppOutcome {
-                method: method.into(),
-                url: url.into(),
-                kind: "response".into(),
-                status,
-                body,
-                error: None,
-                headers: BTreeMap::new(),
-            });
+            let outcome = raw_outcome(method, url, raw);
+            if network_enabled {
+                if let (Some(status), Some(body)) = (outcome.status, &outcome.body) {
+                    emit_response_received(
+                        ws,
+                        state,
+                        &request_id,
+                        url,
+                        status,
+                        &outcome.headers,
+                        body,
+                    )
+                    .await;
+                    emit_loading_finished(ws, &request_id, body).await;
+                }
+            }
+            return Some(outcome);
         }
-        let effective_url = params.get("url").and_then(|v| v.as_str()).unwrap_or(url);
+        let effective_url = params
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(url)
+            .to_owned();
         let effective_method = params
             .get("method")
             .and_then(|v| v.as_str())
-            .unwrap_or(method);
-        let effective_body = params.get("postData").and_then(|v| v.as_str()).or(body);
-        let (status, body) =
-            backend_with(effective_method, effective_url, effective_body, &headers);
+            .unwrap_or(method)
+            .to_owned();
+        let effective_body = params
+            .get("postData")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| body.map(str::to_owned));
+        let (status, body) = backend_with(
+            &effective_method,
+            &effective_url,
+            effective_body.as_deref(),
+            &headers,
+        );
+        let response_headers = backend_response_headers(&body);
+        if network_enabled {
+            emit_response_received(
+                ws,
+                state,
+                &request_id,
+                url,
+                status,
+                &response_headers,
+                &body,
+            )
+            .await;
+        }
+        // HeadersReceived stage: pause with the real status/headers; the
+        // client may fetch the body via getResponseBodyForInterception
+        // and answer with a rebuilt rawResponse.
+        if pattern_matches(&legacy_patterns, url, "HeadersReceived") {
+            state
+                .lock()
+                .expect("sim lock")
+                .response_bodies
+                .insert(request_id.clone(), body.clone());
+            send_json(
+                ws,
+                json!({"method": "Network.requestIntercepted", "params": {
+                    "interceptionId": request_id,
+                    "request": {"method": method, "url": url, "headers": headers, "postData": body},
+                    "resourceType": "Fetch",
+                    "isNavigationRequest": false,
+                    "responseStatusCode": status,
+                    "responseHeaders": response_headers,
+                }}),
+            )
+            .await;
+            let body_for_answer = body.clone();
+            let (_, params) = wait_resolution(ws, state, config, move |m, _| {
+                if m == "Network.getResponseBodyForInterception" {
+                    Some(json!({"body": body_for_answer, "base64Encoded": false}))
+                } else {
+                    None
+                }
+            })
+            .await?;
+            if let Some(error) = params.get("errorReason").and_then(|v| v.as_str()) {
+                let error = error.to_owned();
+                if network_enabled {
+                    emit_loading_failed(ws, &request_id, &error).await;
+                }
+                return Some(AppOutcome {
+                    method: method.into(),
+                    url: url.into(),
+                    kind: "error".into(),
+                    status: None,
+                    body: None,
+                    error: Some(error),
+                    headers: BTreeMap::new(),
+                });
+            }
+            if let Some(raw) = params.get("rawResponse").and_then(|v| v.as_str()) {
+                let outcome = raw_outcome(method, url, raw);
+                if network_enabled {
+                    emit_loading_finished(
+                        ws,
+                        &request_id,
+                        outcome.body.as_deref().unwrap_or_default(),
+                    )
+                    .await;
+                }
+                return Some(outcome);
+            }
+        }
+        if network_enabled {
+            emit_loading_finished(ws, &request_id, &body).await;
+        }
         return Some(AppOutcome {
             method: method.into(),
             url: url.into(),
@@ -647,7 +985,7 @@ async fn simulate_call(
         });
     }
 
-    if pattern_matches(&patterns, url, "Request") {
+    if fetch_enabled && !config.fetch_silent && pattern_matches(&patterns, url, "Request") {
         send_json(
             ws,
             json!({"method": "Fetch.requestPaused", "params": {
@@ -660,20 +998,43 @@ async fn simulate_call(
         let (resolution, params) = wait_resolution(ws, state, config, |_, _| None).await?;
         match resolution.as_str() {
             "Fetch.failRequest" => {
+                let error = params
+                    .get("errorReason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                if network_enabled {
+                    emit_loading_failed(ws, &request_id, error.as_deref().unwrap_or("Failed"))
+                        .await;
+                }
                 return Some(AppOutcome {
                     method: method.into(),
                     url: url.into(),
                     kind: "error".into(),
                     status: None,
                     body: None,
-                    error: params
-                        .get("errorReason")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned),
+                    error,
                     headers: BTreeMap::new(),
                 });
             }
-            "Fetch.fulfillRequest" => return Some(fulfilled_outcome(method, url, &params)),
+            "Fetch.fulfillRequest" => {
+                let outcome = fulfilled_outcome(method, url, &params);
+                if network_enabled {
+                    if let (Some(status), Some(body)) = (outcome.status, &outcome.body) {
+                        emit_response_received(
+                            ws,
+                            state,
+                            &request_id,
+                            url,
+                            status,
+                            &outcome.headers,
+                            body,
+                        )
+                        .await;
+                        emit_loading_finished(ws, &request_id, body).await;
+                    }
+                }
+                return Some(outcome);
+            }
             _ => {
                 let effective_url = params
                     .get("url")
@@ -715,7 +1076,9 @@ async fn simulate_call(
                     &effective_url,
                     effective_body.as_deref(),
                     &effective_headers,
+                    fetch_enabled,
                     &patterns,
+                    network_enabled,
                 )
                 .await;
             }
@@ -731,7 +1094,9 @@ async fn simulate_call(
         url,
         body,
         &headers,
+        fetch_enabled,
         &patterns,
+        network_enabled,
     )
     .await
 }
@@ -747,10 +1112,24 @@ async fn finish_with_backend(
     effective_url: &str,
     request_body: Option<&str>,
     request_headers: &BTreeMap<String, String>,
+    fetch_enabled: bool,
     patterns: &[Value],
+    network_enabled: bool,
 ) -> Option<AppOutcome> {
     let (status, body) = backend_with(method, effective_url, request_body, request_headers);
-    if pattern_matches(patterns, url, "Response") {
+    if network_enabled {
+        emit_response_received(
+            ws,
+            state,
+            request_id,
+            url,
+            status,
+            &backend_response_headers(&body),
+            &body,
+        )
+        .await;
+    }
+    if fetch_enabled && !config.fetch_silent && pattern_matches(patterns, url, "Response") {
         send_json(
             ws,
             json!({"method": "Fetch.requestPaused", "params": {
@@ -775,7 +1154,7 @@ async fn finish_with_backend(
             }
         })
         .await?;
-        return Some(match resolution.as_str() {
+        let outcome = match resolution.as_str() {
             "Fetch.fulfillRequest" => fulfilled_outcome(method, url, &params),
             "Fetch.failRequest" => AppOutcome {
                 method: method.into(),
@@ -794,11 +1173,24 @@ async fn finish_with_backend(
                 url: url.into(),
                 kind: "response".into(),
                 status: Some(status),
-                body: Some(body),
+                body: Some(body.clone()),
                 error: None,
                 headers: BTreeMap::new(),
             },
-        });
+        };
+        if network_enabled {
+            if outcome.kind == "error" {
+                emit_loading_failed(ws, request_id, outcome.error.as_deref().unwrap_or("Failed"))
+                    .await;
+            } else {
+                emit_loading_finished(ws, request_id, outcome.body.as_deref().unwrap_or(&body))
+                    .await;
+            }
+        }
+        return Some(outcome);
+    }
+    if network_enabled {
+        emit_loading_finished(ws, request_id, &body).await;
     }
     Some(AppOutcome {
         method: method.into(),

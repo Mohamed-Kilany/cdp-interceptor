@@ -129,7 +129,10 @@ const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
 
 const emptyState = () => ({
   connection: { status: "disconnected", platform: "", label: "", message: "" },
-  capabilities: { fetch: false, legacy_network: false, browser_version: "" },
+  capabilities: { fetch: false, legacy_network: false, browser_version: "", chrome_major: null },
+  interception: { mode: "none", legacy: false, verified: false, active_patterns: [], last_refresh_error: null,
+    fetch_events: 0, legacy_events: 0, matching_observed: 0, fallback_reason: null, inactive_reason: null,
+    chrome_major: null, browser_version: "", user_agent: "" },
   targets: [],
   traffic: [],
   rules: [],
@@ -137,12 +140,16 @@ const emptyState = () => ({
   breakpoints: { request: false, response: false },
   paused: [],
   rule_stats: {},
-  servlet: { running: false, lan: false, port: 8787, token_required: false, urls: [], routes: [], log: [] },
+  servlet: { running: false, lan: false, port: 60001, token_required: false, urls: [], routes: [], log: [] },
   status_presets: [],
   tools: null,
   saved_filters: [],
   websocket_frames: [],
-  console_logs: []
+  console_logs: [],
+  devices: [],
+  progress: { stage: "", message: "", active: false },
+  working_dir: "",
+  simulator_enabled: false
 });
 
 const defaultTools = () => ({
@@ -156,7 +163,7 @@ const defaultTools = () => ({
 
 let state = emptyState();
 const ui = {
-  view: "traffic",
+  view: "home",
   demoMode: false,
   apiReachable: false,
   wizardAutoOpened: false,
@@ -183,26 +190,23 @@ const ui = {
   toolsDirty: false, toolsLoaded: false,
   contentTabs: { request: "pretty", response: "pretty" },
   schemaText: "", snippets: null, noteDraft: null, noteDraftFor: null,
-  composeTitle: ""
+  composeTitle: "",
+  // v0.4 home/connect
+  editingDeviceId: "", packageData: null, installedApps: [],
+  tizenProfiles: null, initialViewDone: false
 };
 
 const VIEW_TITLES = {
-  traffic: ["Traffic", "Every request your browser or TV app makes, live."],
-  browser: ["Browser", "Navigate, screenshot, emulate a TV screen, switch tabs."],
-  tools: ["Tools", "Block, allow, throttle, map hosts — the whole toolbox."],
-  rules: ["Rules", "Decide what happens to matching requests."],
-  scenarios: ["Scenarios", "Whole test situations, one switch each."],
-  breakpoints: ["Breakpoints", "Pause a request, edit it by hand, let it go."],
-  servlet: ["Local servlet", "Serve local files and canned answers from this machine."],
-  settings: ["Settings & help", "Connection details and friendly answers."]
+  home: "Home", traffic: "Traffic", browser: "Browser", tools: "Tools",
+  rules: "Rules", scenarios: "Scenarios", breakpoints: "Breakpoints",
+  servlet: "Local servlet", settings: "Settings & help"
 };
 
 const PLATFORM_LABELS = {
   "local-browser": "Local browser",
   webos: "LG webOS TV",
   tizen: "Samsung Tizen TV",
-  chromium: "Chromium browser",
-  simulator: "Built-in simulator"
+  chromium: "Chromium browser"
 };
 
 /* ------------------------------ API layer ------------------------------ */
@@ -282,6 +286,8 @@ function applyState(incoming) {
   state = {
     connection: Object.assign(base.connection, incoming.connection || {}),
     capabilities: Object.assign(base.capabilities, incoming.capabilities || {}),
+    interception: Object.assign(base.interception,
+      isPlainObject(incoming.interception) ? incoming.interception : {}),
     targets: Array.isArray(incoming.targets) ? incoming.targets : [],
     traffic: Array.isArray(incoming.traffic) ? incoming.traffic : [],
     rules: Array.isArray(incoming.rules) ? incoming.rules : [],
@@ -296,7 +302,12 @@ function applyState(incoming) {
       : (isPlainObject(incoming.tools) && Array.isArray(incoming.tools.saved_filters)
         ? incoming.tools.saved_filters : []),
     websocket_frames: Array.isArray(incoming.websocket_frames) ? incoming.websocket_frames : [],
-    console_logs: Array.isArray(incoming.console_logs) ? incoming.console_logs : []
+    console_logs: Array.isArray(incoming.console_logs) ? incoming.console_logs : [],
+    devices: Array.isArray(incoming.devices) ? incoming.devices : [],
+    progress: isPlainObject(incoming.progress) ? incoming.progress
+      : { stage: "", message: "", active: false },
+    working_dir: incoming.working_dir || "",
+    simulator_enabled: !!incoming.simulator_enabled
   };
   if (!Array.isArray(state.servlet.urls)) state.servlet.urls = [];
   if (!Array.isArray(state.servlet.routes)) state.servlet.routes = [];
@@ -305,10 +316,11 @@ function applyState(incoming) {
   setDemoMode(false);
   renderAll();
 
-  // First successful load while disconnected: greet with the wizard once.
-  if (!ui.wizardAutoOpened && state.connection.status === "disconnected") {
-    ui.wizardAutoOpened = true;
-    openWizard();
+  // First successful load: Home is the first screen; jump straight to
+  // Traffic only when we are already connected (e.g. CLI pre-connect).
+  if (!ui.initialViewDone) {
+    ui.initialViewDone = true;
+    showView(state.connection.status === "connected" ? "traffic" : "home");
   }
 }
 
@@ -365,9 +377,7 @@ function showView(view) {
   $$(".view").forEach((section) => {
     section.classList.toggle("is-active", section.id === "view-" + view);
   });
-  const titles = VIEW_TITLES[view] || VIEW_TITLES.traffic;
-  $("#view-title").textContent = titles[0];
-  $("#view-subtitle").textContent = titles[1];
+  $("#view-title").textContent = VIEW_TITLES[view] || VIEW_TITLES.traffic;
 }
 
 /* --------------------------- Connection UI --------------------------- */
@@ -456,7 +466,7 @@ const WIZARD_FIELDS = {
       <div class="field">
         <label for="wz-passphrase">Developer Mode passphrase</label>
         <input type="password" id="wz-passphrase" name="passphrase" placeholder="Shown in the Developer Mode app" autocomplete="off">
-        <p class="hint">It stays on this machine and is never saved.</p>
+        
       </div>
     </div>`,
   tizen: `
@@ -476,7 +486,7 @@ const WIZARD_FIELDS = {
       <div class="field">
         <label for="wz-app-id">App ID <span class="muted">(optional)</span></label>
         <input type="text" id="wz-app-id" name="app_id" placeholder="e.g. abcdefghij.MyApp" autocomplete="off">
-        <p class="hint">Only needed if several apps are running and we pick the wrong one.</p>
+        
       </div>
     </div>`,
   chromium: `
@@ -489,15 +499,8 @@ const WIZARD_FIELDS = {
     <div class="field">
       <label for="wz-cdp-url">CDP address</label>
       <input type="text" id="wz-cdp-url" name="cdp_url" placeholder="http://127.0.0.1:9222" autocomplete="off" spellcheck="false">
-      <p class="hint">Leave the default if you used port 9222 on this computer.</p>
+      
     </div>`,
-  simulator: `
-    <div class="wizard-help">
-      <strong>No TV? No problem.</strong>
-      <p>The simulator pretends to be a TV app fetching its home screen, catalogue and
-      playback data. Rules, scenarios and breakpoints all work against it, so you can
-      learn the tool (and demo it) before touching real hardware.</p>
-    </div>`
 };
 
 const wizardValues = {
@@ -534,7 +537,7 @@ function saveWizardPrefs(platform) {
 
 function wizardPlatform() {
   const checked = document.querySelector('input[name="platform"]:checked');
-  return checked ? checked.value : "simulator";
+  return checked ? checked.value : "local-browser";
 }
 
 function captureWizardValues() {
@@ -612,7 +615,8 @@ async function submitWizard(event) {
     host: wizardValues.host,
     passphrase: wizardValues.passphrase,
     app_id: wizardValues.app_id,
-    cdp_url: wizardValues.cdp_url || "http://127.0.0.1:9222"
+    cdp_url: wizardValues.cdp_url || "http://127.0.0.1:9222",
+    save_device: false
   };
   saveWizardPrefs(platform);
 
@@ -622,9 +626,7 @@ async function submitWizard(event) {
   button.textContent = "Connecting…";
   status.hidden = false;
   status.innerHTML = '<span class="spinner" aria-hidden="true"></span>' + esc(
-    platform === "simulator"
-      ? "Starting the simulator…"
-      : "Knocking on the " + PLATFORM_LABELS[platform] + "'s door — this can take a few seconds. If the TV asks you to allow the connection, say yes.");
+    "Knocking on the " + PLATFORM_LABELS[platform] + "'s door — this can take a few seconds. If the TV asks you to allow the connection, say yes.");
 
   try {
     const result = await connectWith(payload);
@@ -645,23 +647,445 @@ async function submitWizard(event) {
 function renderWizardFieldsButtonOnly() {
   const platform = wizardPlatform();
   $("#wizard-connect").textContent =
-    platform === "simulator" ? "Start the simulator"
-    : platform === "local-browser"
+    platform === "local-browser"
       ? (ui.wizardMode === "attach" ? "Attach to browser" : "Launch browser & connect")
       : "Connect";
 }
 
-/** One-click demo path used by the sidebar / empty-state buttons. */
-async function quickSimulator() {
-  if (state.connection.status === "connected") { showView("traffic"); return; }
-  try {
-    await connectWith({ platform: "simulator", host: "", passphrase: "", app_id: "", cdp_url: "" });
-    toast("Simulator connected — sample traffic is on its way.", "success");
-    showView("traffic");
-    fetchState();
-  } catch (err) {
-    toast(err.message, "error");
+/* --------------------------- Home / connect (v0.4) --------------------------- */
+
+function formatLastUsed(unix) {
+  if (!unix) return "never used";
+  const d = new Date(Number(unix) * 1000);
+  if (isNaN(d.getTime())) return "never used";
+  return "last used " + d.toLocaleString([], {
+    day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"
+  });
+}
+
+function renderHome() {
+  const devices = state.devices || [];
+  if (!unchanged("home-devices", JSON.stringify(devices))) {
+    $("#home-devices").innerHTML = devices.length
+      ? devices.map((d) =>
+          '<div class="device-item">' +
+            '<div class="device-item-head"><strong>' + esc(d.name || d.host) + "</strong>" +
+            '<span class="platform-chip">' + esc(PLATFORM_LABELS[d.platform] || d.platform) + "</span></div>" +
+            '<p class="device-item-meta">' + esc(d.host) +
+              (d.app_id ? " · app " + esc(d.app_id) : "") +
+              " · " + esc(formatLastUsed(d.last_used_unix)) + "</p>" +
+            '<div class="device-item-actions">' +
+              '<button type="button" class="btn btn--primary btn--small" data-device-connect="' + esc(d.id) + '">Connect</button>' +
+              '<button type="button" class="btn btn--secondary btn--small" data-device-edit="' + esc(d.id) + '">Edit</button>' +
+              '<button type="button" class="btn btn--secondary btn--small" data-device-delete="' + esc(d.id) + '">Delete</button>' +
+            "</div></div>").join("")
+      : '<p class="muted">No saved devices.</p>';
   }
+  renderConnectProgress();
+  renderTizenProfileOptions();
+}
+
+const PROGRESS_STAGES = ["checking", "signing", "installing", "launching", "connecting", "live"];
+
+function renderConnectProgress() {
+  const progress = state.progress || { stage: "", message: "", active: false };
+  const list = $("#connect-progress");
+  const message = $("#home-progress-message");
+  if (!list || !message) return;
+  const show = !!progress.stage;
+  list.hidden = !show;
+  message.hidden = !show || !progress.message;
+  if (!show) return;
+  message.textContent = progress.message || "";
+  const current = PROGRESS_STAGES.indexOf(progress.stage);
+  $$("#connect-progress li").forEach((li) => {
+    const idx = PROGRESS_STAGES.indexOf(li.dataset.stage);
+    li.classList.toggle("is-error", progress.stage === "error");
+    li.classList.toggle("is-active", progress.active && idx === current);
+    li.classList.toggle("is-done",
+      progress.stage !== "error" && idx >= 0 && (idx < current || progress.stage === "live"));
+  });
+  // Mirror the live stage into the wizard if it is open.
+  const wizardStatus = $("#wizard-status");
+  if (wizardStatus && !$("#wizard-backdrop").hidden && progress.active && progress.message) {
+    wizardStatus.hidden = false;
+    wizardStatus.innerHTML = '<span class="spinner" aria-hidden="true"></span>' + esc(progress.message);
+  }
+}
+
+function homeFormValues() {
+  return {
+    id: ui.editingDeviceId || "",
+    name: $("#home-name").value.trim(),
+    platform: $("#home-platform").value,
+    host: $("#home-host").value.trim(),
+    passphrase: $("#home-passphrase").value.trim(),
+    app_id: $("#home-app-id").value.trim(),
+    tizen_profile: $("#home-tizen-profile").value,
+    save: $("#home-save").checked,
+    force_reinstall: $("#home-force-reinstall").checked
+  };
+}
+
+function syncHomePlatformFields() {
+  const platform = $("#home-platform").value;
+  $("#home-passphrase-field").hidden = platform !== "webos";
+  $("#home-tizen-profile-field").hidden = platform !== "tizen";
+  if (platform === "tizen") ensureTizenProfiles();
+}
+
+function showHomeError(message) {
+  const el = $("#home-error");
+  el.textContent = message || "";
+  el.hidden = !message;
+}
+
+function editDevice(device) {
+  ui.editingDeviceId = device.id;
+  $("#home-form-title").textContent = "Edit " + (device.name || device.host);
+  $("#home-name").value = device.name || "";
+  $("#home-platform").value = ["webos", "tizen", "chromium"].includes(device.platform)
+    ? device.platform : "webos";
+  $("#home-host").value = device.host || "";
+  $("#home-passphrase").value = "";
+  $("#home-passphrase").placeholder = device.has_passphrase
+    ? "Saved — leave blank to keep it" : "Shown in the Developer Mode app";
+  $("#home-app-id").value = device.app_id || "";
+  $("#home-save").checked = true;
+  $("#home-reset").hidden = false;
+  syncHomePlatformFields();
+  if (device.tizen_profile) {
+    ensureTizenProfiles().then(() => { $("#home-tizen-profile").value = device.tizen_profile; });
+  }
+  showHomeError("");
+  $("#home-name").focus();
+}
+
+function resetHomeForm() {
+  ui.editingDeviceId = "";
+  $("#home-form-title").textContent = "Add a TV";
+  for (const id of ["#home-name", "#home-host", "#home-passphrase", "#home-app-id"]) {
+    $(id).value = "";
+  }
+  $("#home-passphrase").placeholder = "Shown in the Developer Mode app";
+  $("#home-save").checked = true;
+  $("#home-reset").hidden = true;
+  showHomeError("");
+}
+
+/** Connect with a payload, showing live progress + polling as a WS fallback. */
+async function connectFlow(payload) {
+  showHomeError("");
+  const button = $("#home-connect");
+  button.disabled = true;
+  button.textContent = "Connecting…";
+  const poller = setInterval(fetchState, 700);
+  try {
+    const result = await connectWith(payload);
+    toast((result && result.message) || "Connected — watch the Traffic tab!", "success");
+    showView("traffic");
+    await fetchState();
+    return result;
+  } catch (err) {
+    showHomeError(err.message);
+    await fetchState();
+    throw err;
+  } finally {
+    clearInterval(poller);
+    button.disabled = false;
+    button.textContent = "Connect";
+  }
+}
+
+function homeConnectPayload(extra) {
+  const v = homeFormValues();
+  const payload = Object.assign({
+    device_id: v.id || undefined,
+    platform: v.platform,
+    host: v.host,
+    passphrase: v.passphrase,
+    app_id: v.app_id,
+    device_name: v.name || undefined,
+    save_device: v.save,
+    force_reinstall: v.force_reinstall,
+    tizen_profile: v.tizen_profile || undefined
+  }, extra || {});
+  if (ui.packageData && !payload.package) {
+    payload.package = { file_name: ui.packageData.file_name, data_base64: ui.packageData.data_base64 };
+  }
+  return payload;
+}
+
+async function submitHome(event) {
+  event.preventDefault();
+  const v = homeFormValues();
+  if (!v.host && !v.id) {
+    showHomeError("Please enter the TV's IP address — you'll find it in the TV's network settings (something like 192.168.1.50).");
+    $("#home-host").focus();
+    return;
+  }
+  const saved = (state.devices || []).find((d) => sameId(d.id, v.id));
+  if (v.platform === "webos" && !v.passphrase && !(saved && saved.has_passphrase)) {
+    showHomeError("Please enter the passphrase from the TV's Developer Mode app. Without it the TV won't let us in.");
+    $("#home-passphrase").focus();
+    return;
+  }
+  await connectFlow(homeConnectPayload()).catch(() => {});
+}
+
+async function saveHomeDevice() {
+  const v = homeFormValues();
+  if (!v.host) { showHomeError("Enter the TV's IP address / host first."); $("#home-host").focus(); return; }
+  try {
+    await post("/api/devices", {
+      id: v.id || undefined, name: v.name, platform: v.platform, host: v.host,
+      passphrase: v.passphrase || undefined, app_id: v.app_id || undefined,
+      tizen_profile: v.tizen_profile || undefined
+    });
+    toast("Device saved.", "success");
+    resetHomeForm();
+    await fetchState();
+  } catch (err) {
+    showHomeError(err.message);
+  }
+}
+
+async function loadInstalledApps() {
+  const v = homeFormValues();
+  const box = $("#home-apps");
+  if (!v.host && !v.id) {
+    showHomeError("Enter the TV's IP address (or pick a saved device) first, then load its apps.");
+    return;
+  }
+  box.innerHTML = '<p class="muted"><span class="spinner" aria-hidden="true"></span>Asking the TV what is installed…</p>';
+  try {
+    const data = await post("/api/apps/list", {
+      device_id: v.id || undefined, platform: v.platform,
+      host: v.host, passphrase: v.passphrase
+    });
+    const apps = Array.isArray(data && data.apps) ? data.apps : [];
+    ui.installedApps = apps;
+    box.innerHTML = apps.length
+      ? '<div class="app-pick-list">' + apps.map((a) =>
+          '<button type="button" class="app-pick" data-app-connect="' + esc(a.id) + '">' +
+            "<span><strong>" + esc(a.title || a.id) + "</strong><small>" + esc(a.id) + "</small></span>" +
+            (a.version ? '<span class="app-version">v' + esc(a.version) + "</span>" : "") +
+          "</button>").join("") + "</div>" +
+        ''
+      : '<p class="muted">The TV reported no installed apps we can launch.</p>';
+  } catch (err) {
+    box.innerHTML = "";
+    showHomeError(err.message);
+  }
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = String(reader.result || "");
+      resolve(text.includes(",") ? text.slice(text.indexOf(",") + 1) : text);
+    };
+    reader.onerror = () => reject(new Error("Couldn't read " + file.name + "."));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function handlePackageFile(file) {
+  if (!file) return;
+  if (!/\.(ipk|wgt)$/i.test(file.name)) {
+    showHomeError("That doesn't look like a TV app package — choose a .ipk (LG webOS) or .wgt (Samsung Tizen) file.");
+    return;
+  }
+  showHomeError("");
+  const box = $("#package-info");
+  box.innerHTML = '<p class="muted"><span class="spinner" aria-hidden="true"></span>Inspecting ' + esc(file.name) + "…</p>";
+  try {
+    const dataBase64 = await fileToBase64(file);
+    const data = await post("/api/package/inspect", { file_name: file.name, data_base64: dataBase64 });
+    const info = (data && data.package) || {};
+    ui.packageData = { file_name: file.name, data_base64: dataBase64, info };
+    if (info.platform === "webos" || info.platform === "tizen") {
+      $("#home-platform").value = info.platform;
+      syncHomePlatformFields();
+    }
+    box.innerHTML =
+      '<div class="package-info-box"><div><strong>' + esc(info.title || info.app_id || file.name) + "</strong>" +
+      "<small>" + esc(info.app_id || "") +
+        (info.version ? " · v" + esc(info.version) : "") +
+        " · " + esc(PLATFORM_LABELS[info.platform] || info.platform || "") +
+        " · " + esc(file.name) + "</small></div>" +
+      '<button type="button" class="btn btn--secondary btn--small" id="package-clear">Remove</button></div>' +
+      '';
+    $("#package-clear").addEventListener("click", clearPackage);
+  } catch (err) {
+    ui.packageData = null;
+    box.innerHTML = "";
+    showHomeError(err.message);
+  }
+}
+
+function clearPackage() {
+  ui.packageData = null;
+  $("#package-info").innerHTML = "";
+  $("#package-file").value = "";
+}
+
+/* --------------------------- Tizen signing profiles --------------------------- */
+
+async function ensureTizenProfiles(force) {
+  if (ui.tizenProfiles && !force) return ui.tizenProfiles;
+  try {
+    const data = await api("/api/tizen/profiles");
+    ui.tizenProfiles = Array.isArray(data && data.profiles) ? data.profiles : [];
+  } catch (err) {
+    ui.tizenProfiles = [];
+  }
+  renderTizenProfileOptions();
+  renderTizenProfilesList();
+  return ui.tizenProfiles;
+}
+
+function renderTizenProfileOptions() {
+  const select = $("#home-tizen-profile");
+  if (!select || !ui.tizenProfiles) return;
+  const signature = ui.tizenProfiles.join("\n");
+  if (unchanged("tizen-profile-options", signature)) return;
+  const current = select.value;
+  select.innerHTML = '<option value="">Default / first imported</option>' +
+    ui.tizenProfiles.map((name) =>
+      '<option value="' + esc(name) + '">' + esc(name) + "</option>").join("");
+  select.value = current;
+}
+
+function renderTizenProfilesList() {
+  const box = $("#tizen-profiles-list");
+  if (!box || !ui.tizenProfiles) return;
+  box.innerHTML = ui.tizenProfiles.length
+    ? ui.tizenProfiles.map((name) =>
+        '<div class="profile-item"><strong>' + esc(name) + "</strong>" +
+        '<button type="button" class="btn btn--secondary btn--small" data-profile-delete="' +
+          esc(name) + '">Delete</button></div>').join("")
+    : '<p class="muted">No signing profiles imported yet.</p>';
+}
+
+async function submitTizenProfile(event) {
+  event.preventDefault();
+  const errorBox = $("#tp-error");
+  const fail = (message) => { errorBox.textContent = message; errorBox.hidden = false; };
+  errorBox.hidden = true;
+  const name = $("#tp-name").value.trim();
+  const authorFile = $("#tp-author-file").files[0];
+  const distributorFile = $("#tp-distributor-file").files[0];
+  if (!name) return fail("Give the signing profile a name.");
+  if (!authorFile || !distributorFile) {
+    return fail("Choose both certificate files: author .p12 and distributor .p12.");
+  }
+  const button = $("#tp-import");
+  button.disabled = true;
+  try {
+    const data = await post("/api/tizen/profiles/import", {
+      name,
+      author_p12_base64: await fileToBase64(authorFile),
+      author_password: $("#tp-author-password").value,
+      distributor_p12_base64: await fileToBase64(distributorFile),
+      distributor_password: $("#tp-distributor-password").value
+    });
+    ui.tizenProfiles = Array.isArray(data && data.profiles) ? data.profiles : null;
+    await ensureTizenProfiles(true);
+    toast("Signing profile “" + name + "” imported.", "success");
+    event.target.reset();
+  } catch (err) {
+    fail(err.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function bindHomeEvents() {
+  $("#home-form").addEventListener("submit", submitHome);
+  $("#home-platform").addEventListener("change", syncHomePlatformFields);
+  $("#home-save-device").addEventListener("click", saveHomeDevice);
+  $("#home-apps-btn").addEventListener("click", loadInstalledApps);
+  $("#home-reset").addEventListener("click", resetHomeForm);
+  $("#home-devices").addEventListener("click", async (event) => {
+    const connectBtn = event.target.closest("[data-device-connect]");
+    const editBtn = event.target.closest("[data-device-edit]");
+    const deleteBtn = event.target.closest("[data-device-delete]");
+    const devices = state.devices || [];
+    if (connectBtn) {
+      const device = devices.find((d) => sameId(d.id, connectBtn.dataset.deviceConnect));
+      if (!device) return;
+      editDevice(device); // reflect it in the form, then connect from there
+      const payload = homeConnectPayload();
+      // A plain saved-device connect attaches to the running app unless a
+      // package was dropped in; don't force-launch the saved app id.
+      if (!ui.packageData) payload.app_id = "";
+      await connectFlow(payload).catch(() => {});
+    } else if (editBtn) {
+      const device = devices.find((d) => sameId(d.id, editBtn.dataset.deviceEdit));
+      if (device) editDevice(device);
+    } else if (deleteBtn) {
+      const device = devices.find((d) => sameId(d.id, deleteBtn.dataset.deviceDelete));
+      if (!device) return;
+      if (!window.confirm("Delete saved device “" + (device.name || device.host) + "”?")) return;
+      try {
+        await post("/api/devices/delete", { id: device.id });
+        if (sameId(ui.editingDeviceId, device.id)) resetHomeForm();
+        toast("Device deleted.", "success");
+        await fetchState();
+      } catch (err) {
+        showHomeError(err.message);
+      }
+    }
+  });
+  $("#home-apps").addEventListener("click", async (event) => {
+    const btn = event.target.closest("[data-app-connect]");
+    if (!btn) return;
+    $("#home-app-id").value = btn.dataset.appConnect;
+    await connectFlow(homeConnectPayload({ app_id: btn.dataset.appConnect, package: null }))
+      .catch(() => {});
+  });
+
+  const drop = $("#package-drop");
+  const fileInput = $("#package-file");
+  drop.addEventListener("click", () => fileInput.click());
+  drop.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); fileInput.click(); }
+  });
+  fileInput.addEventListener("change", () => handlePackageFile(fileInput.files[0]));
+  for (const type of ["dragenter", "dragover"]) {
+    drop.addEventListener(type, (event) => {
+      event.preventDefault();
+      drop.classList.add("is-dragover");
+    });
+  }
+  for (const type of ["dragleave", "drop"]) {
+    drop.addEventListener(type, (event) => {
+      event.preventDefault();
+      drop.classList.remove("is-dragover");
+    });
+  }
+  drop.addEventListener("drop", (event) => {
+    const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+    handlePackageFile(file);
+  });
+
+  $("#tizen-profile-form").addEventListener("submit", submitTizenProfile);
+  $("#tizen-profiles-list").addEventListener("click", async (event) => {
+    const btn = event.target.closest("[data-profile-delete]");
+    if (!btn) return;
+    if (!window.confirm("Delete signing profile “" + btn.dataset.profileDelete + "”?")) return;
+    try {
+      const data = await post("/api/tizen/profiles/delete", { name: btn.dataset.profileDelete });
+      ui.tizenProfiles = Array.isArray(data && data.profiles) ? data.profiles : null;
+      await ensureTizenProfiles(true);
+      toast("Signing profile deleted.", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+  syncHomePlatformFields();
 }
 
 /* --------------------------- Traffic view --------------------------- */
@@ -876,13 +1300,13 @@ function renderTraffic() {
     $(".traffic-table").hidden = false;
     if (state.traffic.length > 0) {
       $("#traffic-empty-title").textContent = "Nothing matches those filters";
-      $("#traffic-empty-text").textContent = "Try a shorter search, or clear the method/status filters to see everything again.";
+      $("#traffic-empty-text").textContent = "Adjust filters.";
       $("#traffic-empty-connect").hidden = true;
     } else {
       $("#traffic-empty-title").textContent = "No traffic yet";
       $("#traffic-empty-text").textContent = state.connection.status === "connected"
-        ? "You're connected. Now use the app on the TV — every request it makes will appear here, live."
-        : "Connect a TV (or the simulator), then use the app on the TV. Every request it makes will appear here, live.";
+        ? "Use the app on the TV."
+        : "Connect a device.";
       $("#traffic-empty-connect").hidden = state.connection.status === "connected";
     }
     renderTrafficDetail();
@@ -970,7 +1394,7 @@ function renderTrafficAlt(items) {
   const t0 = starts.length ? Math.min.apply(null, starts) : 0;
   const span = Math.max(1, Math.max.apply(null,
     timed.map((t) => (isNaN(t.start) ? 0 : t.start - t0) + Math.max(t.dur, 1))));
-  alt.innerHTML = '<p class="hint timeline-hint">Each bar starts when the request started; its length is how long it took. Long bars = slow answers.</p>' +
+  alt.innerHTML = '' +
     timed.slice().reverse().map(({ item, start, dur }) => {
       const left = isNaN(start) ? 0 : ((start - t0) / span) * 100;
       const width = Math.max(0.6, (Math.max(dur, 1) / span) * 100);
@@ -1255,7 +1679,7 @@ function contentViewerHtml(item, kind) {
   }
   if (img) {
     html += panel("image", '<img class="content-image" alt="Image response preview" src="' +
-      esc(img) + '"><p class="hint">Preview of the image body exactly as received.</p>');
+      esc(img) + '">');
   }
   const rawText = typeof body === "string" ? body : (body == null ? "" : JSON.stringify(body));
   html += panel("raw", rawText
@@ -1576,8 +2000,7 @@ function renderRules() {
   if (meta) {
     meta.textContent = all.length === 0 ? "" :
       "Showing " + rules.length + " of " + all.length + " rules" +
-      (ui.selectedRules.size ? " · " + ui.selectedRules.size + " selected" : "") +
-      ". Tick rules to enable/disable them in bulk; every change can be undone.";
+      (ui.selectedRules.size ? " · " + ui.selectedRules.size + " selected" : "") + ".";
   }
   const undoBtn = $("#undo-rules-btn");
   if (undoBtn) undoBtn.disabled = ui.undoStack.length === 0;
@@ -1589,11 +2012,15 @@ function renderRules() {
   list.innerHTML = rules.map((rule) => {
     const scenario = state.scenarios.find((sc) => sameId(sc.id, rule.scenario_id));
     const stats = ruleStats(rule.id);
-    const statsText = stats
-      ? "Seen " + (stats.seen || 0) + " · intercepted " + (stats.intercepted || 0) +
-        (stats.remaining != null ? " · " + stats.remaining + " left in budget" : "") +
-        (stats.last_hit_at ? " · last hit " + formatTime(stats.last_hit_at) : "")
-      : "";
+    const hits = stats ? (stats.intercepted || 0) : 0;
+    const statsText = "hits " + hits +
+      (hits > 0 ? " — matched" : " — not intercepted yet") +
+      " · seen " + (stats ? (stats.seen || 0) : 0) +
+      " · intercepted " + hits +
+      (stats && stats.remaining != null ? " · " + stats.remaining + " left in budget" : "") +
+      (stats && stats.last_hit_at ? " · last hit " + formatTime(stats.last_hit_at) : "") +
+      (stats && stats.last_match_at && stats.last_match_at !== stats.last_hit_at
+        ? " · last match (observed) " + formatTime(stats.last_match_at) : "");
     return '<div class="rule-item' + (rule.enabled ? "" : " is-disabled") +
       (rule.id === ui.editingRuleId ? " is-editing" : "") + '" data-rule-id="' + esc(rule.id) + '">' +
       '<input type="checkbox" class="rule-select" data-rule-select="' + esc(rule.id) + '"' +
@@ -1607,11 +2034,12 @@ function renderRules() {
       ' <span class="action-chip">' + esc(ACTION_LABELS[(rule.action || {}).type] || "Pass") + "</span>" +
       " " + stageBadge((rule.action || {}).type) +
       (rule.mode && rule.mode !== "auto" ? ' <span class="mode-chip">' + esc(MODE_LABELS[rule.mode]) + "</span>" : "") +
-      (scenario ? ' <span class="scenario-chip">' + esc(scenario.name) + "</span>" : "") +
+      (scenario ? ' <span class="scenario-chip">' + esc(scenario.name) +
+        (rule.enabled && !scenario.enabled ? " — scenario OFF, rule inactive" : "") + "</span>" : "") +
       (rule.folder ? ' <span class="folder-chip">' + esc(rule.folder) + "</span>" : "") +
       (rule.tags || []).map((t) => ' <span class="tag-chip">' + esc(t) + "</span>").join("") +
       '</div><div class="rule-summary" title="' + esc(ruleSummary(rule)) + '">' + esc(ruleSummary(rule)) + "</div>" +
-      (statsText ? '<div class="rule-stats">' + esc(statsText) + "</div>" : "") +
+      '<div class="rule-stats">' + esc(statsText) + "</div>" +
       "</div>" +
       '<div class="rule-actions">' +
       '<button type="button" class="btn btn--secondary btn--small" data-rule-edit="' + esc(rule.id) + '">Edit</button>' +
@@ -1758,7 +2186,7 @@ function openRuleEditor(ruleId, draft) {
   const selected = state.traffic.find((t) => sameId(t.id, ui.selectedTrafficId));
   const lastTraffic = state.traffic[state.traffic.length - 1];
   $("#regex-sample").value = (selected && selected.url) || (lastTraffic && lastTraffic.url) || "";
-  $("#test-bench-target").textContent = selected
+  const tbt = $("#test-bench-target"); if (tbt) tbt.textContent = selected
     ? "The request you selected in Traffic will be checked first, in detail."
     : "Tip: select a request in Traffic first to get a detailed check for that one request.";
 
@@ -1807,7 +2235,7 @@ function closeRuleEditor() {
 function fieldHtml(id, label, value, attrs, hint) {
   return '<div class="field"><label for="' + id + '">' + label + "</label>" +
     '<input type="text" id="' + id + '" value="' + esc(value == null ? "" : value) + '" ' +
-    (attrs || "") + ">" + (hint ? '<p class="hint">' + hint + "</p>" : "") + "</div>";
+    (attrs || "") + ">" + "" + "</div>";
 }
 
 function textareaHtml(id, label, value, rows, placeholder, hint, jsonEditor) {
@@ -1815,7 +2243,7 @@ function textareaHtml(id, label, value, rows, placeholder, hint, jsonEditor) {
     '<textarea id="' + id + '" rows="' + (rows || 5) + '" placeholder="' + esc(placeholder || "") +
     '" spellcheck="false"' + (jsonEditor ? ' data-json-editor="1"' : "") + ">" +
     esc(value == null ? "" : value) + "</textarea>" +
-    (hint ? '<p class="hint">' + hint + "</p>" : "") + "</div>";
+    "" + "</div>";
 }
 
 /* ---------- Reusable row editors (matchers, headers, find/replace) ---------- */
@@ -1917,7 +2345,7 @@ function headerEditorHtml(prefix, actionLike, options) {
     (opts.allowRemoveOp ? "1" : "") + '">' +
     rows.map((r) => headerRowHtml(r, opts.allowRemoveOp)).join("") + "</div>" +
     '<button type="button" class="btn btn--secondary btn--small" data-add-header="' + prefix + '">+ Add header</button>' +
-    (opts.hint ? '<p class="hint">' + opts.hint + "</p>" : "") + "</div>";
+    "" + "</div>";
 }
 
 function collectHeaderEditor(prefix, errors) {
@@ -1948,7 +2376,7 @@ function findReplaceHtml(prefix, rows) {
   return '<div class="field"><span class="field-label">Find &amp; replace in the body</span>' +
     '<div id="' + prefix + '-find-replace">' + list.map(findReplaceRowHtml).join("") + "</div>" +
     '<button type="button" class="btn btn--secondary btn--small" data-add-find-replace="' + prefix + '">+ Add find &amp; replace</button>' +
-    '<p class="hint">Plain text by default; tick “regex” for a pattern. Disabled rows are kept but not applied.</p></div>';
+    '</div>';
 }
 
 function findReplaceRowHtml(row) {
@@ -1987,7 +2415,7 @@ function patchOpsHtml(prefix, ops) {
   const list = Array.isArray(ops) && ops.length ? ops : [{ op: "set", path: "$.", value: "" }];
   return '<div id="' + prefix + '-patch-ops">' + list.map(patchOpHtml).join("") + "</div>" +
     '<button type="button" class="btn btn--secondary btn--small" data-add-patch-op="' + prefix + '">+ Add another JSON edit</button>' +
-    '<p class="hint">Paths look like <code>$.user.subscribed</code> or <code>$.items[0].price</code>. Value is JSON: <code>false</code>, <code>42</code>, <code>"text"</code>, <code>{"a":1}</code>. Plain text without quotes is treated as a string.</p>';
+    '';
 }
 
 function patchOpHtml(op) {
@@ -2047,7 +2475,7 @@ function statusFieldHtml(prefix, value, options) {
       '<option value="' + i + '">' + esc(preset.label || (preset.status + "")) + "</option>").join("") +
     "</select></div>" +
     '<p class="hint preset-note" id="' + prefix + '-preset-note">' +
-    esc(opts.hint || "500 = server error · 404 = not found · 401 = logged out · 403 = forbidden. Presets also fill in sensible headers/body where that applies.") +
+    esc(opts.hint || "") +
     "</p></div>";
 }
 
@@ -2180,7 +2608,7 @@ function actionFieldsHtml(prefix, type, a) {
       '<label class="switch-row"><input type="checkbox" id="' + prefix + '-body-enabled"' +
       (a.body != null ? " checked" : "") +
       '><span class="switch" aria-hidden="true"></span>' +
-      "<span><strong>Replace the whole body</strong><small>Off = keep the real body (JSON edits and find &amp; replace still apply).</small></span></label>" +
+      "<span><strong>Replace the whole body</strong></span></label>" +
       textareaHtml(prefix + "-body", "Replacement body", a.body || "", 8, "", "", true) +
       "</div>";
   }
@@ -2196,7 +2624,7 @@ function actionFieldsHtml(prefix, type, a) {
       '<label class="switch-row"><input type="checkbox" id="' + prefix + '-template"' +
       (a.template ? " checked" : "") +
       '><span class="switch" aria-hidden="true"></span>' +
-      "<span><strong>Treat the file as a template</strong><small>Captured values from the match (named regex groups, query parameters) can be inserted as <code>{{name}}</code>.</small></span></label>" +
+      "<span><strong>Treat the file as a template</strong></span></label>" +
       "</div>";
   }
   if (type === "local_directory") {
@@ -2212,7 +2640,7 @@ function actionFieldsHtml(prefix, type, a) {
     const fallback = a.fallback || "fail";
     return '<div class="action-scope">' +
       fieldHtml(prefix + "-base-url", "Send matching requests to this base address", a.base_url || "",
-        'placeholder="http://127.0.0.1:8787  or  https://staging.example.com" autocomplete="off" spellcheck="false"',
+        'placeholder="http://127.0.0.1:60001  or  https://staging.example.com" autocomplete="off" spellcheck="false"',
         "The request path and query are kept. Point this at the local servlet to serve your own files, or at staging to compare environments.") +
       fieldHtml(prefix + "-url-template", "…or build the exact URL from a template (optional)", a.url_template || "",
         'placeholder="https://staging.example.com{{path}}?src=tv" autocomplete="off" spellcheck="false"',
@@ -2255,7 +2683,7 @@ function actionFieldsHtml(prefix, type, a) {
       reasons.map((r) => '<option value="' + r + '"' + (current === r ? " selected" : "") + ">" +
         r + " — " + esc(FAIL_REASON_HINTS[r] || "") + "</option>").join("") +
       (reasons.includes(current) ? "" : '<option value="' + esc(current) + '" selected>' + esc(current) + "</option>") +
-      '</select><p class="hint">The app sees a network error, exactly as if the connection really did this.</p></div></div>';
+      '</select></div></div>';
   }
   if (type === "sequence") {
     const steps = Array.isArray(a.steps) && a.steps.length ? a.steps
@@ -2284,10 +2712,9 @@ function actionFieldsHtml(prefix, type, a) {
       subSelect(prefix + "-res-type", RESPONSE_ACTION_TYPES, res && res.type, "Response action") +
       '<div id="' + prefix + '-res-fields">' +
       (res ? actionFieldsHtml(prefix + "-res", res.type, res) : "") + "</div></div>" +
-      '<p class="hint">Example: rewrite the request to staging, then patch the JSON that comes back — one rule, both stages.</p></div>';
+      '</div>';
   }
-  return '<div class="action-scope"><p class="hint">Nothing else to configure — matching requests pass through' +
-    " (add a delay in Mode &amp; cut-off if you want them slowed down).</p></div>";
+  return '<div class="action-scope"></div>';
 }
 
 const FAIL_REASON_HINTS = {
@@ -2365,7 +2792,7 @@ function bindPatchOpButtons(root) {
 
 function renderActionFields(action) {
   const type = $("#action-type").value;
-  $("#action-hint").textContent = ACTION_HINTS[type] || "";
+  const ah = $("#action-hint"); if (ah) ah.textContent = ACTION_HINTS[type] || "";
   $("#action-stage-badge").innerHTML = stageBadge(type);
   const a = action && action.type === type ? action : { type };
   $("#action-fields").innerHTML = actionFieldsHtml("a", type, a);
@@ -2637,6 +3064,12 @@ async function submitRule(event) {
   const saveBtn = $("#editor-save");
   saveBtn.disabled = true;
   try {
+    if (rule.enabled && rule.scenario_id) {
+      const scenario = state.scenarios.find((sc) => sameId(sc.id, rule.scenario_id));
+      if (scenario && !scenario.enabled) {
+        await post("/api/scenarios/toggle", { id: scenario.id, enabled: true }).catch(() => {});
+      }
+    }
     await saveAllRules(rules, "Rule “" + rule.name + "” saved" +
       (rule.enabled ? " and active." : " (currently disabled)."));
     closeRuleEditor();
@@ -3195,10 +3628,7 @@ function renderBreakpoints() {
       "<h3>" + esc(method) + " " + esc(pathOf(p.url) || p.url || "") + "</h3>" +
       '<span class="paused-waiting" data-waiting-for="' + esc(p.id) + '"></span></div>' +
       '<p class="paused-url">' + esc(p.url || "") + "</p>" +
-      '<p class="hint" style="margin-bottom:12px">' + (isResponse
-        ? "The app hasn't seen this response yet. Edit anything, then Continue — or Fulfill to send your edited version as-is, or Fail to kill it."
-        : "This request hasn't left the TV yet. Edit anything, then Continue — or Fulfill to answer it yourself without asking the server, or Fail to kill it.") +
-      " It will continue on its own if left waiting too long.</p>" +
+      '<p class="muted">Auto-continues if left waiting.</p>' +
       '<div class="field-row">' +
       '<div class="field"><label for="paused-method-' + esc(p.id) + '">Method</label>' +
       '<input type="text" id="paused-method-' + esc(p.id) + '" data-paused-field="method" value="' + esc(method) + '" autocomplete="off"></div>' +
@@ -3430,10 +3860,7 @@ function renderServlet() {
     if (servlet.port) $("#servlet-port").value = servlet.port;
   }
   $("#servlet-lan-warning").hidden = !($("#servlet-lan").checked || servlet.lan);
-  $("#servlet-token-hint").textContent = servlet.token_required
-    ? "A token is currently set. Type a new one to replace it; applying with this blank removes it (you'll be asked first)."
-    : "Callers add it as an X-Token header or ?token=… . Strongly recommended with LAN access.";
-
+  
   $("#servlet-urls").innerHTML = servlet.urls.length
     ? servlet.urls.map((url) =>
         '<div class="servlet-url"><code>' + esc(url) + "</code>" +
@@ -3497,7 +3924,10 @@ async function applyServletSettings() {
 
 function renderSettings() {
   if (unchanged("settings", JSON.stringify(
-      [state.connection, state.capabilities, state.targets, ui.demoMode]))) return;
+      [state.connection, state.capabilities, state.interception, state.targets, ui.demoMode, state.working_dir]))) return;
+  const workingDir = $("#working-dir");
+  if (workingDir) workingDir.textContent = state.working_dir || "—";
+  ensureTizenProfiles();
   const conn = state.connection;
   const caps = state.capabilities;
   const cap = (ok, yesText, noText) => ok
@@ -3510,6 +3940,8 @@ function renderSettings() {
     "<dt>Device</dt><dd>" + esc(conn.label || PLATFORM_LABELS[conn.platform] || conn.platform || "—") + "</dd>" +
     (conn.message ? "<dt>Message</dt><dd>" + esc(conn.message) + "</dd>" : "");
 
+  const diag = state.interception || {};
+  const modeLabel = { fetch: "Fetch", legacy: "Legacy Network", none: "None (pass-through)" }[diag.mode] || diag.mode || "—";
   $("#capability-details").innerHTML =
     "<dt>Full interception</dt><dd>" + cap(!!caps.fetch,
       "requests can be paused, edited and answered locally",
@@ -3517,7 +3949,23 @@ function renderSettings() {
     "<dt>Legacy network</dt><dd>" + cap(!!caps.legacy_network,
       "older network events are available as a fallback",
       "not reported by this device") + "</dd>" +
-    "<dt>Browser version</dt><dd>" + esc(caps.browser_version || "—") + "</dd>";
+    "<dt>Browser version</dt><dd>" + esc(caps.browser_version || diag.browser_version || "—") +
+      ((caps.chrome_major || diag.chrome_major) ? " (Chrome " + esc(caps.chrome_major || diag.chrome_major) + ")" : "") + "</dd>" +
+    "<dt>Interception mode</dt><dd>" + esc(modeLabel) +
+      (diag.mode && diag.mode !== "none"
+        ? (diag.verified ? " — verified (real interception events seen)"
+                          : " — not verified yet (no interception event seen)")
+        : "") + "</dd>" +
+    "<dt>Active patterns</dt><dd>" + esc((diag.active_patterns || []).join(", ") || "—") + "</dd>" +
+    "<dt>Interception events</dt><dd>Fetch " + esc(diag.fetch_events || 0) +
+      " · legacy " + esc(diag.legacy_events || 0) +
+      " · matching observed passing " + esc(diag.matching_observed || 0) + "</dd>" +
+    (diag.inactive_reason
+      ? "<dt>Not armed</dt><dd>" + esc(diag.inactive_reason) + "</dd>" : "") +
+    (diag.fallback_reason
+      ? "<dt>Fallback</dt><dd>" + esc(diag.fallback_reason) + "</dd>" : "") +
+    (diag.last_refresh_error
+      ? "<dt>Last refresh error</dt><dd>" + esc(diag.last_refresh_error) + "</dd>" : "");
 
   $("#targets-list").innerHTML = state.targets.length
     ? state.targets.map((t) =>
@@ -3672,7 +4120,7 @@ function localBrowserFieldsHtml() {
 
 function wizardTabPickerHtml() {
   if (!ui.wizardTargets.length) {
-    return '<p class="hint">No tabs fetched yet — or just press “Attach to browser” and we\'ll take the first page.</p>';
+    return '';
   }
   return '<fieldset class="fieldset fieldset--plain"><legend class="field-label">Tab to attach to</legend>' +
     '<div class="browser-pick-list">' + ui.wizardTargets.map((t, i) =>
@@ -3961,9 +4409,9 @@ function renderTools() {
   $("#tools-allow").value = (tools.allow_list || []).join("\n");
   $("#tools-focus").value = (tools.focus_hosts || []).join(", ");
   $("#tools-toggles").innerHTML = TOOL_TOGGLES.map(([key, label, hint]) =>
-    '<label class="switch-row"><input type="checkbox" data-tool-toggle="' + key + '"' +
+    '<label class="switch-row" title="' + esc(hint) + '"><input type="checkbox" data-tool-toggle="' + key + '"' +
     (tools[key] ? " checked" : "") + '><span class="switch" aria-hidden="true"></span>' +
-    "<span><strong>" + esc(label) + "</strong><small>" + esc(hint) + "</small></span></label>").join("");
+    "<span><strong>" + esc(label) + "</strong></span></label>").join("");
   $("#tools-map-rows").innerHTML = (tools.host_mappings || []).map(mapRowHtml).join("") ||
     '<p class="muted" data-empty-note>No mappings. Add one to reroute a host.</p>';
   const throttle = tools.throttle || {};
@@ -4301,6 +4749,7 @@ async function importSessionFile(file) {
 
 function renderAll() {
   renderConnection();
+  renderHome();
   renderTraffic();
   renderBrowserPanel();
   renderTools();
@@ -4318,9 +4767,9 @@ function bindEvents() {
   $$(".nav-item").forEach((btn) =>
     btn.addEventListener("click", () => { showView(btn.dataset.view); renderConnection(); }));
 
-  $("#connect-btn").addEventListener("click", openWizard);
-  $("#traffic-empty-connect").addEventListener("click", openWizard);
-  $("#sidebar-simulator").addEventListener("click", quickSimulator);
+  $("#connect-btn").addEventListener("click", () => showView("home"));
+  $("#traffic-empty-connect").addEventListener("click", () => showView("home"));
+  bindHomeEvents();
   $("#disconnect-btn").addEventListener("click", () =>
     act(() => post("/api/disconnect", {}), "Disconnected. Your rules and scenarios are kept.")
       .catch(() => {}));
@@ -4495,6 +4944,13 @@ function bindEvents() {
     const rules = state.rules.map((r) =>
       sameId(r.id, toggle.dataset.ruleToggle) ? Object.assign({}, r, { enabled: toggle.checked }) : r);
     const rule = rules.find((r) => sameId(r.id, toggle.dataset.ruleToggle));
+    // Enabling a rule must make it actually fire: turn its scenario on too.
+    if (toggle.checked && rule && rule.scenario_id) {
+      const scenario = state.scenarios.find((sc) => sameId(sc.id, rule.scenario_id));
+      if (scenario && !scenario.enabled) {
+        await post("/api/scenarios/toggle", { id: scenario.id, enabled: true }).catch(() => {});
+      }
+    }
     await saveAllRules(rules, "Rule “" + (rule ? rule.name : "") + "” " +
       (toggle.checked ? "enabled." : "disabled.")).catch(() => {});
   });
@@ -4737,7 +5193,7 @@ function bindEvents() {
       $("#browser-shot").innerHTML =
         '<img class="screenshot-img" alt="Screenshot of the connected browser tab" src="' +
         esc(data.data_url) + '">' +
-        '<p class="hint"><a href="' + esc(data.data_url) +
+        '<p class="muted"><a href="' + esc(data.data_url) +
         '" download="cdpinterceptor-screenshot.png">Download PNG</a></p>';
       toast("Screenshot captured.", "success");
     } else {
@@ -4864,7 +5320,7 @@ function init() {
   renderChaosGallery();
   loadWizardPrefs();
   bindEvents();
-  showView("traffic");
+  showView("home");
   renderAll();
   ensureBrowserCatalog();
   fetchState();
@@ -4874,3 +5330,78 @@ function init() {
 }
 
 document.addEventListener("DOMContentLoaded", init);
+
+/* ---------------- v0.5 UX layer: theme, toasts, mode pill, pause-all, live tail, arrows ---------------- */
+(function uxLayer() {
+  const root = document.documentElement;
+  try {
+    const saved = localStorage.getItem("cdp-theme");
+    if (saved === "light" || saved === "dark") root.dataset.theme = saved;
+  } catch (e) { /* storage unavailable */ }
+  window.cdpToast = function (message, isError) {
+    const stack = document.querySelector("#toast-stack");
+    if (!stack) return;
+    const el = document.createElement("div");
+    el.className = "toast" + (isError ? " toast--error" : "");
+    el.textContent = message;
+    stack.appendChild(el);
+    setTimeout(() => el.remove(), isError ? 7000 : 4200);
+  };
+  document.addEventListener("DOMContentLoaded", () => {
+    const toggle = document.querySelector("#theme-toggle");
+    if (toggle) toggle.addEventListener("click", () => {
+      root.dataset.theme = root.dataset.theme === "light" ? "dark" : "light";
+      try { localStorage.setItem("cdp-theme", root.dataset.theme); } catch (e) {}
+      window.cdpToast(root.dataset.theme === "light" ? "Light theme" : "Dark theme");
+    });
+    const pauseBtn = document.querySelector("#pause-all-btn");
+    if (pauseBtn) pauseBtn.addEventListener("click", async () => {
+      const on = pauseBtn.getAttribute("aria-pressed") !== "true";
+      try {
+        await api("/api/breakpoints", { method: "POST", body: { request: on, response: false } });
+        pauseBtn.setAttribute("aria-pressed", String(on));
+        pauseBtn.textContent = on ? "Resume all" : "Pause all";
+        window.cdpToast(on ? "Pausing every request — watch Breakpoints" : "Requests flowing again");
+        fetchState();
+      } catch (e) { window.cdpToast("Could not change pause-all: " + e.message, true); }
+    });
+    const tail = document.querySelector("#live-tail-toggle");
+    if (tail) tail.addEventListener("click", () => {
+      const on = tail.getAttribute("aria-pressed") !== "true";
+      tail.setAttribute("aria-pressed", String(on));
+      tail.textContent = on ? "Live tail" : "Live tail off";
+      window.__cdpLiveTail = on;
+    });
+    window.__cdpLiveTail = true;
+    setInterval(() => {
+      const pill = document.querySelector("#mode-pill-text");
+      if (!pill || typeof state === "undefined") return;
+      const mode = (state.interception && state.interception.mode) || "none";
+      const paused = (state.paused || []).length;
+      pill.textContent = paused ? paused + " paused" :
+        mode === "fetch" ? "Intercepting · Fetch" :
+        mode === "legacy" ? "Intercepting · Legacy" : "Pass-through";
+      if (pauseBtn && state.breakpoints) {
+        const on = !!state.breakpoints.request;
+        pauseBtn.setAttribute("aria-pressed", String(on));
+        pauseBtn.textContent = on ? "Resume all" : "Pause all";
+      }
+      if (window.__cdpLiveTail && ui && ui.view === "traffic") {
+        const scroller = document.querySelector(".traffic-scroll, #traffic-table-wrap");
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      }
+    }, 900);
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
+      const rows = Array.from(document.querySelectorAll("#view-traffic tbody tr"));
+      if (!rows.length) return;
+      event.preventDefault();
+      const current = rows.findIndex((r) => r.classList.contains("is-selected"));
+      const next = event.key === "ArrowDown"
+        ? Math.min(rows.length - 1, current + 1) : Math.max(0, current - 1);
+      rows[next].click();
+      rows[next].scrollIntoView({ block: "nearest" });
+    });
+  });
+})();

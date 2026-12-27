@@ -120,6 +120,7 @@ async fn fail_and_status_and_delay() {
     let sim = Simulator::start(SimulatorConfig {
         flavour: "tizen".into(),
         legacy_only: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -204,6 +205,7 @@ async fn legacy_network_fallback() {
     let sim = Simulator::start(SimulatorConfig {
         flavour: "webos".into(),
         legacy_only: true,
+        ..Default::default()
     })
     .await
     .unwrap();

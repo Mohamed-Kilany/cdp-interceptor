@@ -7,7 +7,8 @@
 
 use crate::patch::{patch_json_body, redact_headers, rewrite_headers};
 use crate::rules::{
-    apply_find_replace, apply_header_ops, Action, HeaderOp, RequestView, Rule, RuleMode, RuleSet,
+    apply_find_replace, apply_header_ops, glob_matches, Action, HeaderOp, RequestView, Rule,
+    RuleMode, RuleSet,
 };
 use crate::template::{render_template, TemplateContext};
 use crate::tools::{run_script, tool_header_edits, SessionFile, ToolSettings};
@@ -16,7 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, oneshot};
@@ -112,6 +113,70 @@ pub struct Capabilities {
     pub fetch: bool,
     pub legacy_network: bool,
     pub browser_version: Option<String>,
+    /// Chrome major parsed from `Browser.getVersion` product / user agent.
+    pub chrome_major: Option<u32>,
+    pub user_agent: Option<String>,
+}
+
+/// Live interception diagnostics (v0.4.4). `Fetch.enable` succeeding is not
+/// proof interception works — old engines (webOS 4.6 / Chrome ~53) can
+/// accept it and never emit `Fetch.requestPaused`. `verified` only turns
+/// true once a real interception event for the active mode has been seen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InterceptionDiagnostics {
+    /// "fetch", "legacy" or "none" (nothing currently being intercepted).
+    pub mode: String,
+    /// Current engine preference, even when mode is "none" (no patterns).
+    pub legacy: bool,
+    pub verified: bool,
+    pub active_patterns: Vec<String>,
+    pub last_refresh_error: Option<String>,
+    pub fetch_events: u64,
+    pub legacy_events: u64,
+    /// Network-observed requests that matched an enabled rule / active
+    /// pattern while Fetch was unverified (the watchdog trigger count).
+    pub matching_observed: u64,
+    pub fallback_reason: Option<String>,
+    /// Why enabled rules are not armed (e.g. their scenario is off).
+    pub inactive_reason: Option<String>,
+    pub chrome_major: Option<u32>,
+    pub browser_version: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl Default for InterceptionDiagnostics {
+    fn default() -> Self {
+        Self {
+            mode: "none".into(),
+            legacy: false,
+            verified: false,
+            active_patterns: Vec::new(),
+            last_refresh_error: None,
+            fetch_events: 0,
+            legacy_events: 0,
+            matching_observed: 0,
+            fallback_reason: None,
+            inactive_reason: None,
+            chrome_major: None,
+            browser_version: None,
+            user_agent: None,
+        }
+    }
+}
+
+/// Parse the Chrome major version from a product string
+/// (`Chrome/53.0.2785.0 ...`) or a user agent (`... Chrome/53.0.2785.0 ...`).
+pub fn parse_chrome_major(text: &str) -> Option<u32> {
+    for marker in ["Chrome/", "Chromium/", "CriOS/"] {
+        if let Some(rest) = text.split(marker).nth(1) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(major) = digits.parse::<u32>() {
+                return Some(major);
+            }
+        }
+    }
+    None
 }
 
 /// Live per-rule counters shown in the GUI (hits, budget remaining).
@@ -121,6 +186,9 @@ pub struct RuleStats {
     pub intercepted: u64,
     pub breaks: u64,
     pub last_hit_at: Option<u64>,
+    /// Last time a matching request was seen, intercepted or merely
+    /// observed passing (e.g. the Fetch-silent watchdog trigger).
+    pub last_match_at: Option<u64>,
     pub remaining: Option<u64>,
 }
 
@@ -130,6 +198,7 @@ struct RuleStatsInner {
     intercepted: u64,
     breaks: u64,
     last_hit_at: Option<u64>,
+    last_match_at: Option<u64>,
     first_seen: Option<Instant>,
 }
 
@@ -152,6 +221,7 @@ pub struct Engine {
     pub websocket_frames: Mutex<Vec<WebSocketFrame>>,
     pub console_logs: Mutex<Vec<ConsoleLog>>,
     pub target_label: RwLock<String>,
+    pub interception: Mutex<InterceptionDiagnostics>,
     sticky: Mutex<StickyStore>,
 }
 
@@ -177,6 +247,7 @@ impl Engine {
             websocket_frames: Mutex::new(Vec::new()),
             console_logs: Mutex::new(Vec::new()),
             target_label: RwLock::new(String::new()),
+            interception: Mutex::new(InterceptionDiagnostics::default()),
             sticky: Mutex::new(StickyStore::default()),
         })
     }
@@ -232,11 +303,34 @@ impl Engine {
                         intercepted: inner.intercepted,
                         breaks: inner.breaks,
                         last_hit_at: inner.last_hit_at,
+                        last_match_at: inner.last_match_at,
                         remaining,
                     },
                 )
             })
             .collect()
+    }
+
+    pub fn diagnostics(&self) -> InterceptionDiagnostics {
+        self.interception.lock().expect("interception lock").clone()
+    }
+
+    fn update_diagnostics<F: FnOnce(&mut InterceptionDiagnostics)>(&self, f: F) {
+        {
+            let mut diag = self.interception.lock().expect("interception lock");
+            f(&mut diag);
+        }
+        self.notify();
+    }
+
+    /// Record a matching request that was only observed (not intercepted):
+    /// seen + last-match move, intercepted does not.
+    pub fn note_rule_seen(&self, rule: &Rule) {
+        let mut stats = self.stats.lock().expect("stats lock");
+        let inner = stats.entry(rule.id.clone()).or_default();
+        inner.seen += 1;
+        inner.last_match_at = Some(now_ms());
+        inner.first_seen.get_or_insert_with(Instant::now);
     }
 
     pub fn reset_counters(&self, rule_id: Option<&str>) {
@@ -342,6 +436,7 @@ impl Engine {
         }
         inner.intercepted += 1;
         inner.last_hit_at = Some(now_ms());
+        inner.last_match_at = inner.last_hit_at;
         Some(inner.intercepted)
     }
 
@@ -394,6 +489,19 @@ pub enum SessionError {
 
 type PendingActions = Arc<Mutex<HashMap<String, (Rule, Action, u64, BTreeMap<String, String>)>>>;
 type TrafficIds = Arc<Mutex<HashMap<String, u64>>>;
+/// One Network-domain request being observed, keyed by CDP request id.
+/// Kept while Fetch is unverified too, so the watchdog can prove a
+/// matching request passed without a Fetch event, and so a Fetch pause
+/// for the same call merges into this entry instead of duplicating it.
+#[derive(Clone)]
+struct ObservedEntry {
+    traffic_id: u64,
+    started: Instant,
+    view: RequestView,
+    /// Watchdog already counted/acted on this request.
+    counted: bool,
+}
+type ObservedTraffic = Arc<Mutex<HashMap<String, ObservedEntry>>>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
 struct CdpClient {
@@ -435,7 +543,9 @@ impl CdpClient {
 pub struct SessionHandle {
     client: Arc<CdpClient>,
     pub capabilities: Capabilities,
-    legacy: bool,
+    /// Shared/mutable: the runtime watchdog may switch Fetch -> legacy
+    /// mid-session, and refresh/disconnect must use the current mode.
+    legacy: Arc<AtomicBool>,
     engine: Arc<Engine>,
     reader: tokio::task::JoinHandle<()>,
 }
@@ -446,9 +556,15 @@ impl SessionHandle {
         self.client.call(method, params).await
     }
 
+    pub fn is_legacy(&self) -> bool {
+        self.legacy.load(Ordering::SeqCst)
+    }
+
     /// Re-apply interception patterns after rules/breakpoints change.
+    /// Errors are surfaced in diagnostics; a Fetch refresh error falls
+    /// back to legacy automatically.
     pub async fn refresh_patterns(&self) {
-        let _ = enable_interception(&self.client, &self.engine, self.legacy).await;
+        let _ = enable_interception(&self.client, &self.engine, &self.legacy).await;
     }
 
     pub async fn disconnect(self) {
@@ -469,7 +585,7 @@ impl SessionHandle {
                 },
             );
         }
-        if self.legacy {
+        if self.is_legacy() {
             let _ = self
                 .client
                 .call("Network.setRequestInterception", json!({"patterns": []}))
@@ -477,14 +593,31 @@ impl SessionHandle {
         } else {
             let _ = self.client.call("Fetch.disable", json!({})).await;
         }
+        self.engine.update_diagnostics(|d| {
+            d.mode = "none".into();
+            d.active_patterns.clear();
+        });
         self.reader.abort();
     }
 }
 
+/// URL patterns worth pausing for. Empty means "intercept nothing": no
+/// enabled candidate rules, no global breakpoints and no request tools.
+/// Callers must then disable interception outright — `Fetch.enable` with an
+/// empty pattern list means "intercept everything" in CDP, which is how a
+/// fresh connection used to pause every request on the TV.
 fn fetch_patterns(engine: &Engine) -> Vec<Value> {
     let rules = engine.rules.read().expect("rules lock");
     let breakpoints = *engine.breakpoints.read().expect("breakpoints lock");
-    let hosts = if engine.tools.read().expect("tools lock").any_request_tool() {
+    let tools_active = engine.tools.read().expect("tools lock").any_request_tool();
+    if rules.candidates().is_empty()
+        && !breakpoints.request
+        && !breakpoints.response
+        && !tools_active
+    {
+        return Vec::new();
+    }
+    let hosts = if tools_active {
         None
     } else {
         rules.intercept_hosts()
@@ -506,24 +639,220 @@ fn fetch_patterns(engine: &Engine) -> Vec<Value> {
     patterns
 }
 
+/// Legacy Network patterns mirroring `fetch_patterns` (empty = intercept
+/// nothing, which `Network.setRequestInterception` expresses directly).
+fn legacy_patterns(engine: &Engine) -> Vec<Value> {
+    fetch_patterns(engine)
+        .iter()
+        .map(|pattern| {
+            let stage = match pattern.get("requestStage").and_then(|v| v.as_str()) {
+                Some("Response") => "HeadersReceived",
+                _ => "Request",
+            };
+            json!({
+                "urlPattern": pattern.get("urlPattern").cloned().unwrap_or(json!("*")),
+                "interceptionStage": stage,
+            })
+        })
+        .collect()
+}
+
+/// Human-readable active pattern list for diagnostics/GUI.
+fn pattern_strings(patterns: &[Value]) -> Vec<String> {
+    patterns
+        .iter()
+        .map(|p| {
+            let url = p.get("urlPattern").and_then(|v| v.as_str()).unwrap_or("*");
+            let stage = p
+                .get("requestStage")
+                .or_else(|| p.get("interceptionStage"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Request");
+            format!("{url} ({stage})")
+        })
+        .collect()
+}
+
+/// Does `url` match any of these CDP urlPatterns? (`*` = any run, as CDP.)
+fn url_matches_patterns(patterns: &[Value], url: &str) -> bool {
+    patterns.iter().any(|p| {
+        let pattern = p.get("urlPattern").and_then(|v| v.as_str()).unwrap_or("*");
+        glob_matches(pattern, url)
+    })
+}
+
+fn record_applied(engine: &Engine, legacy: bool, patterns: &[Value]) {
+    engine.update_diagnostics(|d| {
+        d.legacy = legacy;
+        d.mode = if patterns.is_empty() {
+            "none".into()
+        } else if legacy {
+            "legacy".into()
+        } else {
+            "fetch".into()
+        };
+        // Verified means a real event for this mode was seen; switching
+        // mode re-derives it from the event counters.
+        d.verified = if patterns.is_empty() {
+            false
+        } else if legacy {
+            d.legacy_events > 0
+        } else {
+            d.fetch_events > 0
+        };
+        d.active_patterns = pattern_strings(patterns);
+        let inactive = {
+            let rules = engine.rules.read().expect("rules lock");
+            rules
+                .enabled_but_inactive()
+                .iter()
+                .map(|r| {
+                    format!(
+                        "'{}' (scenario '{}' is off)",
+                        r.name,
+                        rules.scenario_name(r).unwrap_or("missing")
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        d.inactive_reason = if inactive.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Enabled rule(s) not armed: {}. Switch the scenario on in Scenarios, or re-enable the rule to turn its scenario on.",
+                inactive.join(", ")
+            ))
+        };
+    });
+}
+
+/// Switch to legacy Network interception now (watchdog / refresh error /
+/// old engine). Records the reason; errors land in diagnostics.
+async fn fallback_to_legacy(
+    client: &CdpClient,
+    engine: &Engine,
+    legacy_flag: &Arc<AtomicBool>,
+    reason: String,
+) -> Result<(), String> {
+    legacy_flag.store(true, Ordering::SeqCst);
+    engine.update_diagnostics(|d| {
+        d.legacy = true;
+        d.fallback_reason = Some(reason);
+    });
+    let _ = client.call("Fetch.disable", json!({})).await;
+    let patterns = legacy_patterns(engine);
+    match client
+        .call(
+            "Network.setRequestInterception",
+            json!({"patterns": patterns}),
+        )
+        .await
+    {
+        Ok(_) => {
+            record_applied(engine, true, &legacy_patterns(engine));
+            Ok(())
+        }
+        Err(e) => {
+            engine.update_diagnostics(|d| {
+                d.last_refresh_error =
+                    Some(format!("legacy Network.setRequestInterception failed: {e}"));
+                d.mode = "none".into();
+                d.active_patterns.clear();
+            });
+            Err(e)
+        }
+    }
+}
+
+/// Apply the current interception patterns. With nothing to intercept this
+/// disables Fetch (never `Fetch.enable` with empty patterns: CDP reads that
+/// as "intercept all") or clears legacy patterns, so traffic flows untouched
+/// and is merely observed via Network events. A Fetch error falls back to
+/// legacy and is surfaced in diagnostics instead of being swallowed.
 async fn enable_interception(
     client: &CdpClient,
     engine: &Engine,
-    legacy: bool,
+    legacy_flag: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    if legacy_flag.load(Ordering::SeqCst) {
+        let patterns = legacy_patterns(engine);
+        return match client
+            .call(
+                "Network.setRequestInterception",
+                json!({"patterns": patterns}),
+            )
+            .await
+        {
+            Ok(_) => {
+                record_applied(engine, true, &legacy_patterns(engine));
+                Ok(())
+            }
+            Err(e) => {
+                engine.update_diagnostics(|d| {
+                    d.last_refresh_error =
+                        Some(format!("legacy Network.setRequestInterception failed: {e}"));
+                });
+                Err(e)
+            }
+        };
+    }
+    let patterns = fetch_patterns(engine);
+    let result = if patterns.is_empty() {
+        client.call("Fetch.disable", json!({})).await
+    } else {
+        client
+            .call("Fetch.enable", json!({"patterns": patterns}))
+            .await
+    };
+    match result {
+        Ok(_) => {
+            record_applied(engine, false, &fetch_patterns(engine));
+            Ok(())
+        }
+        Err(e) => {
+            engine.update_diagnostics(|d| {
+                d.last_refresh_error = Some(format!("Fetch refresh failed: {e}"));
+            });
+            fallback_to_legacy(
+                client,
+                engine,
+                legacy_flag,
+                format!(
+                    "Fetch.enable/refresh failed ({e}); switched to legacy Network interception"
+                ),
+            )
+            .await
+        }
+    }
+}
+
+/// Pattern that can never match a real request, used to probe whether the
+/// target supports Fetch / legacy interception even when there is currently
+/// nothing to intercept (so `enable_interception` would only disable).
+/// NOTE (v0.4.4): a successful probe is NOT proof interception works —
+/// old engines accept Fetch.enable and then never pause anything. That is
+/// why connect() prefers legacy on Chrome < 59 and the runtime watchdog
+/// watches for matching traffic passing an unverified Fetch.
+const PROBE_PATTERN: &str = "https://cdp-interceptor-probe.invalid/*";
+
+async fn probe_interception(client: &CdpClient, legacy: bool) -> Result<(), String> {
     if legacy {
         client
             .call(
                 "Network.setRequestInterception",
                 json!({"patterns": [
-                    {"urlPattern": "*", "interceptionStage": "Request"},
-                    {"urlPattern": "*", "interceptionStage": "HeadersReceived"}
+                    {"urlPattern": PROBE_PATTERN, "interceptionStage": "Request"}
                 ]}),
             )
             .await?;
     } else {
         client
-            .call("Fetch.enable", json!({"patterns": fetch_patterns(engine)}))
+            .call(
+                "Fetch.enable",
+                json!({"patterns": [
+                    {"urlPattern": PROBE_PATTERN, "requestStage": "Request"}
+                ]}),
+            )
             .await?;
     }
     Ok(())
@@ -581,62 +910,251 @@ pub async fn connect(ws_url: &str, engine: Arc<Engine>) -> Result<SessionHandle,
         }
     });
 
-    // Capability probing: version, then Fetch, then legacy Network.
+    // Capability verification (v0.4.4): Fetch.enable succeeding is not
+    // proof — the LG 2022 / webOS 4.6 engine (Chrome ~53, predating the
+    // Fetch domain in Chrome 59) accepted it and never paused anything,
+    // while Network observation kept recording real 200s. So: parse the
+    // Chrome major and prefer legacy directly on old engines; on newer
+    // ones probe Fetch but stay "unverified" until a real
+    // Fetch.requestPaused arrives (the dispatcher watchdog falls back to
+    // legacy if matching traffic passes without one).
     let mut capabilities = Capabilities::default();
+    let _ = client.call("Network.enable", json!({})).await;
+    let _ = client.call("Runtime.enable", json!({})).await;
+    let _ = client.call("Log.enable", json!({})).await;
+    let _ = client.call("Page.enable", json!({})).await;
     if let Ok(version) = client.call("Browser.getVersion", json!({})).await {
         capabilities.browser_version = version
             .get("product")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
+        capabilities.user_agent = version
+            .get("userAgent")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
     }
-    let _ = client.call("Network.enable", json!({})).await;
-    let _ = client.call("Runtime.enable", json!({})).await;
-    let _ = client.call("Log.enable", json!({})).await;
-    let _ = client.call("Page.enable", json!({})).await;
-    let legacy = match enable_interception(&client, &engine, false).await {
-        Ok(()) => {
-            capabilities.fetch = true;
-            false
+    capabilities.chrome_major = capabilities
+        .browser_version
+        .as_deref()
+        .and_then(parse_chrome_major)
+        .or_else(|| {
+            capabilities
+                .user_agent
+                .as_deref()
+                .and_then(parse_chrome_major)
+        });
+    if capabilities.chrome_major.is_none() {
+        // Some TV engines report no usable product string; ask the page.
+        if let Ok(result) = client
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": "navigator.userAgent", "returnByValue": true}),
+            )
+            .await
+        {
+            if let Some(ua) = result
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_str())
+            {
+                capabilities.user_agent = Some(ua.to_owned());
+                capabilities.chrome_major = parse_chrome_major(ua);
+            }
         }
-        Err(_) => match enable_interception(&client, &engine, true).await {
+    }
+    engine.update_diagnostics(|d| {
+        *d = InterceptionDiagnostics {
+            chrome_major: capabilities.chrome_major,
+            browser_version: capabilities.browser_version.clone(),
+            user_agent: capabilities.user_agent.clone(),
+            ..InterceptionDiagnostics::default()
+        };
+    });
+    let legacy_flag = Arc::new(AtomicBool::new(false));
+    let old_chrome = capabilities.chrome_major.is_some_and(|major| major < 59);
+    // Probe with an impossible pattern first: with the default (empty) rule
+    // set there is nothing to intercept, and merely disabling would not
+    // prove the target supports interception at all. Then apply the real
+    // patterns (which disables interception again when nothing to pause).
+    if old_chrome {
+        let major = capabilities.chrome_major.unwrap_or(0);
+        match probe_interception(&client, true).await {
             Ok(()) => {
                 capabilities.legacy_network = true;
-                true
+                legacy_flag.store(true, Ordering::SeqCst);
+                engine.update_diagnostics(|d| {
+                    d.fallback_reason = Some(format!(
+                        "Chrome {major} predates the Fetch domain (Chrome 59); using legacy Network interception directly"
+                    ));
+                });
+                let _ = enable_interception(&client, &engine, &legacy_flag).await;
             }
-            Err(_) => {
-                reader.abort();
-                return Err(SessionError::NoInterception);
+            Err(legacy_err) => {
+                // Legacy refused too: try Fetch as a last resort.
+                match probe_interception(&client, false).await {
+                    Ok(()) => {
+                        capabilities.fetch = true;
+                        engine.update_diagnostics(|d| {
+                            d.last_refresh_error = Some(format!(
+                                "legacy probe failed on Chrome {major}: {legacy_err}"
+                            ));
+                        });
+                        let _ = enable_interception(&client, &engine, &legacy_flag).await;
+                    }
+                    Err(_) => {
+                        reader.abort();
+                        return Err(SessionError::NoInterception);
+                    }
+                }
             }
-        },
-    };
+        }
+    } else {
+        match probe_interception(&client, false).await {
+            Ok(()) => {
+                capabilities.fetch = true;
+                // May itself fall back to legacy on a refresh error.
+                let _ = enable_interception(&client, &engine, &legacy_flag).await;
+                if legacy_flag.load(Ordering::SeqCst) {
+                    capabilities.legacy_network = true;
+                }
+            }
+            Err(fetch_err) => match probe_interception(&client, true).await {
+                Ok(()) => {
+                    capabilities.legacy_network = true;
+                    legacy_flag.store(true, Ordering::SeqCst);
+                    engine.update_diagnostics(|d| {
+                        d.last_refresh_error =
+                            Some(format!("Fetch.enable probe failed: {fetch_err}"));
+                        d.fallback_reason = Some(format!(
+                            "Fetch.enable failed ({fetch_err}); using legacy Network interception"
+                        ));
+                    });
+                    let _ = enable_interception(&client, &engine, &legacy_flag).await;
+                }
+                Err(_) => {
+                    reader.abort();
+                    return Err(SessionError::NoInterception);
+                }
+            },
+        }
+    }
+
+    // v0.4.5: arm unconditionally from whatever rules/breakpoints/tools
+    // already exist at connect time. The probe branches above call
+    // enable_interception, but a pre-existing enabled rule must never
+    // depend on a later rule-change refresh to become active.
+    let _ = enable_interception(&client, &engine, &legacy_flag).await;
+    if legacy_flag.load(Ordering::SeqCst) {
+        capabilities.legacy_network = true;
+    }
 
     // Dispatcher: one task per paused request so a slow rule or a manual
     // breakpoint never blocks other traffic.
     let dispatch_client = client.clone();
     let dispatch_engine = engine.clone();
+    let dispatch_legacy = legacy_flag.clone();
     tokio::spawn(async move {
         // Actions decided at request stage that must be applied at response
         // stage, keyed by CDP request id.
         let pending_actions: PendingActions = Arc::new(Mutex::new(HashMap::new()));
         let traffic_ids: TrafficIds = Arc::new(Mutex::new(HashMap::new()));
+        let legacy_pending: PendingActions = Arc::new(Mutex::new(HashMap::new()));
+        let legacy_traffic_ids: TrafficIds = Arc::new(Mutex::new(HashMap::new()));
+        let observed: ObservedTraffic = Arc::new(Mutex::new(HashMap::new()));
         while let Some((method, params)) = event_rx.recv().await {
             match method.as_str() {
                 "Fetch.requestPaused" => {
+                    // A real pause: Fetch is now verified, watchdog disarms.
+                    dispatch_engine.update_diagnostics(|d| {
+                        d.fetch_events += 1;
+                        if d.mode == "fetch" {
+                            d.verified = true;
+                        }
+                    });
                     let client = dispatch_client.clone();
                     let engine = dispatch_engine.clone();
                     let pending_actions = pending_actions.clone();
                     let traffic_ids = traffic_ids.clone();
+                    let observed = observed.clone();
                     tokio::spawn(async move {
-                        handle_fetch_paused(client, engine, pending_actions, traffic_ids, params)
-                            .await;
+                        handle_fetch_paused(
+                            client,
+                            engine,
+                            pending_actions,
+                            traffic_ids,
+                            observed,
+                            params,
+                        )
+                        .await;
                     });
                 }
                 "Network.requestIntercepted" => {
+                    dispatch_engine.update_diagnostics(|d| {
+                        d.legacy_events += 1;
+                        if d.mode == "legacy" {
+                            d.verified = true;
+                        }
+                    });
                     let client = dispatch_client.clone();
                     let engine = dispatch_engine.clone();
+                    let legacy_pending = legacy_pending.clone();
+                    let legacy_traffic_ids = legacy_traffic_ids.clone();
+                    let observed = observed.clone();
                     tokio::spawn(async move {
-                        handle_legacy_intercepted(client, engine, params).await;
+                        handle_legacy_intercepted(
+                            client,
+                            engine,
+                            legacy_pending,
+                            legacy_traffic_ids,
+                            observed,
+                            params,
+                        )
+                        .await;
                     });
+                }
+                // Traffic capture without interception: when nothing is
+                // being paused (default rule set), observe Network events
+                // so the traffic log still fills. Also observed while
+                // Fetch is active-but-unverified, so the watchdog can
+                // catch matching traffic passing a silent Fetch (the
+                // Fetch handler merges into the observed entry, so still
+                // exactly one entry per call).
+                "Network.requestWillBeSent" => {
+                    observe_request(&dispatch_engine, &observed, &params);
+                }
+                "Network.responseReceived" => {
+                    observe_response(&dispatch_engine, &observed, &params);
+                    // Headers arrived with no Fetch pause for a matching
+                    // request: Fetch is silent. Await the legacy switch
+                    // inline so it lands before later events are handled.
+                    watchdog_check(
+                        &dispatch_client,
+                        &dispatch_engine,
+                        &dispatch_legacy,
+                        &observed,
+                        &params,
+                    )
+                    .await;
+                }
+                "Network.loadingFinished" => {
+                    let client = dispatch_client.clone();
+                    let engine = dispatch_engine.clone();
+                    let legacy_flag = dispatch_legacy.clone();
+                    let observed = observed.clone();
+                    tokio::spawn(async move {
+                        observe_finished(client, engine, legacy_flag, observed, params).await;
+                    });
+                }
+                "Network.loadingFailed" => {
+                    watchdog_check(
+                        &dispatch_client,
+                        &dispatch_engine,
+                        &dispatch_legacy,
+                        &observed,
+                        &params,
+                    )
+                    .await;
+                    observe_failed(&dispatch_engine, &observed, &params);
                 }
                 "Network.webSocketCreated" => {
                     dispatch_engine
@@ -759,7 +1277,7 @@ pub async fn connect(ws_url: &str, engine: Arc<Engine>) -> Result<SessionHandle,
     Ok(SessionHandle {
         client,
         capabilities,
-        legacy,
+        legacy: legacy_flag,
         engine,
         reader,
     })
@@ -809,6 +1327,309 @@ struct PausedContext {
     stage: &'static str,
     status: Option<u16>,
     response_headers: BTreeMap<String, String>,
+    /// Traffic entry already recorded by Network observation for this
+    /// same call (while Fetch was unverified); merge, never duplicate.
+    observed_traffic_id: Option<u64>,
+}
+
+/// Record a Network-domain request that is not (yet) being intercepted.
+/// Observed when interception is inactive, and while Fetch is active but
+/// unverified (watchdog + merge target). Skipped once interception is
+/// verified/active in legacy mode, where the handlers record entries.
+fn observe_request(engine: &Arc<Engine>, observed: &ObservedTraffic, params: &Value) {
+    if !fetch_patterns(engine).is_empty() {
+        let diag = engine.diagnostics();
+        if !((diag.mode == "fetch" && !diag.verified) || diag.mode == "none") {
+            return;
+        }
+    }
+    let request_id = params
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    if request_id.is_empty() {
+        return;
+    }
+    let request = params.get("request").cloned().unwrap_or(Value::Null);
+    let view = RequestView {
+        method: request
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GET")
+            .to_owned(),
+        url: request
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        headers: headers_from_json(request.get("headers")),
+        body: request
+            .get("postData")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        resource_type: params
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        response_status: None,
+        response_headers: BTreeMap::new(),
+    };
+    let traffic_id = engine.next_traffic_id.fetch_add(1, Ordering::SeqCst);
+    // A redirect reuses the request id: the previous hop stays in the log
+    // as-is and this hop gets its own entry.
+    observed.lock().expect("observed lock").insert(
+        request_id,
+        ObservedEntry {
+            traffic_id,
+            started: Instant::now(),
+            view: view.clone(),
+            counted: false,
+        },
+    );
+    engine.record(TrafficEntry {
+        id: traffic_id,
+        started_at: now_ms(),
+        method: view.method.clone(),
+        url: view.url.clone(),
+        host: view.host(),
+        path: view.path(),
+        status: None,
+        resource_type: view.resource_type.clone(),
+        duration_ms: None,
+        matched_rule: None,
+        action_taken: Some("passed (not intercepted)".into()),
+        request_headers: redact_headers(&view.headers),
+        request_body: view.body.as_deref().map(truncate),
+        response_headers: BTreeMap::new(),
+        response_body: None,
+        original_response_body: None,
+        stage_badges: Vec::new(),
+        error: None,
+        marked: false,
+        note: String::new(),
+        target_label: engine.target_label.read().expect("label lock").clone(),
+        websocket: view.resource_type.as_deref() == Some("WebSocket")
+            || view
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("upgrade")),
+    });
+}
+
+fn observe_response(engine: &Arc<Engine>, observed: &ObservedTraffic, params: &Value) {
+    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let response = params.get("response").cloned().unwrap_or(Value::Null);
+    let status = response
+        .get("status")
+        .and_then(|v| v.as_u64())
+        .map(|s| s as u16);
+    let headers = headers_from_json(response.get("headers"));
+    let traffic_id = {
+        let mut map = observed.lock().expect("observed lock");
+        let Some(entry) = map.get_mut(request_id) else {
+            return;
+        };
+        entry.view.response_status = status;
+        entry.view.response_headers = headers.clone();
+        entry.traffic_id
+    };
+    engine.update_traffic(traffic_id, |entry| {
+        if status.is_some() {
+            entry.status = status;
+        }
+        if !headers.is_empty() {
+            entry.response_headers = redact_headers(&headers);
+        }
+        if entry.resource_type.is_none() {
+            entry.resource_type = params
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+        }
+    });
+}
+
+/// Runtime watchdog (v0.4.4): patterns are active, Fetch has never paused
+/// anything (unverified), and a Network-observed request matching an
+/// enabled rule — or any active pattern — has reached response/failure
+/// without a Fetch event. That proves Fetch is silent on this engine:
+/// switch to legacy immediately so subsequent matching requests intercept.
+/// The observed entry is labelled (not duplicated) and rule seen-counters
+/// move without claiming an interception.
+async fn watchdog_check(
+    client: &Arc<CdpClient>,
+    engine: &Arc<Engine>,
+    legacy_flag: &Arc<AtomicBool>,
+    observed: &ObservedTraffic,
+    params: &Value,
+) {
+    if legacy_flag.load(Ordering::SeqCst) {
+        return;
+    }
+    let diag = engine.diagnostics();
+    if diag.verified || diag.fetch_events > 0 {
+        return;
+    }
+    if diag.mode != "fetch" && diag.mode != "none" {
+        return;
+    }
+    let patterns = fetch_patterns(engine);
+    if patterns.is_empty() {
+        return;
+    }
+    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let entry = {
+        let mut map = observed.lock().expect("observed lock");
+        let Some(entry) = map.get_mut(request_id) else {
+            return;
+        };
+        if entry.counted {
+            return;
+        }
+        entry.counted = true;
+        entry.clone()
+    };
+    // Fetch never pauses WebSockets or non-HTTP URLs; those passing is
+    // not evidence of a silent Fetch.
+    if entry.view.resource_type.as_deref() == Some("WebSocket")
+        || !(entry.view.url.starts_with("http://") || entry.view.url.starts_with("https://"))
+    {
+        return;
+    }
+    let matched_rule = {
+        let rules = engine.rules.read().expect("rules lock");
+        rules.first_match(&entry.view).cloned()
+    };
+    if matched_rule.is_none() && !url_matches_patterns(&patterns, &entry.view.url) {
+        return;
+    }
+    engine.update_diagnostics(|d| {
+        d.matching_observed += 1;
+    });
+    if let Some(rule) = &matched_rule {
+        engine.note_rule_seen(rule);
+    }
+    if diag.mode == "none" {
+        // Enabled rules exist but nothing was armed (connect-time race /
+        // refresh missed). Arm now; next matching request intercepts.
+        let _ = enable_interception(client, engine, legacy_flag).await;
+        engine.update_traffic(entry.traffic_id, |traffic| {
+            if let Some(rule) = &matched_rule {
+                traffic.matched_rule = Some(rule.name.clone());
+            }
+            traffic.action_taken =
+                Some("passed (not intercepted — interception was not armed; armed now)".into());
+        });
+        return;
+    }
+    let reason = format!(
+        "Fetch silent: {} {} matched {} but completed without Fetch.requestPaused; switched to legacy Network interception",
+        entry.view.method,
+        entry.view.url,
+        matched_rule
+            .as_ref()
+            .map(|r| format!("rule '{}'", r.name))
+            .unwrap_or_else(|| "an active interception pattern".into())
+    );
+    let result = fallback_to_legacy(client, engine, legacy_flag, reason).await;
+    let label = match &result {
+        Ok(()) => "passed (not intercepted — Fetch silent; switched to legacy)".to_owned(),
+        Err(e) => format!("passed (not intercepted — Fetch silent; legacy fallback failed: {e})"),
+    };
+    engine.update_traffic(entry.traffic_id, |traffic| {
+        if let Some(rule) = &matched_rule {
+            traffic.matched_rule = Some(rule.name.clone());
+        }
+        traffic.action_taken = Some(label);
+    });
+}
+
+/// Loading finished: best-effort response body via Network.getResponseBody
+/// (some resource types / old engines refuse; the entry still completes).
+async fn observe_finished(
+    client: Arc<CdpClient>,
+    engine: Arc<Engine>,
+    legacy_flag: Arc<AtomicBool>,
+    observed: ObservedTraffic,
+    params: Value,
+) {
+    // A matching request that finished without responseReceived reaching
+    // the watchdog first still proves a silent Fetch.
+    watchdog_check(&client, &engine, &legacy_flag, &observed, &params).await;
+    let request_id = params
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let Some(entry) = observed.lock().expect("observed lock").remove(&request_id) else {
+        return;
+    };
+    let (traffic_id, started) = (entry.traffic_id, entry.started);
+    let body = match client
+        .call("Network.getResponseBody", json!({"requestId": request_id}))
+        .await
+    {
+        Ok(result) => {
+            let raw = result
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if result
+                .get("base64Encoded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                BASE64
+                    .decode(raw)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .ok()
+            } else if raw.is_empty() {
+                None
+            } else {
+                Some(raw.to_owned())
+            }
+        }
+        Err(_) => None,
+    };
+    engine.update_traffic(traffic_id, |entry| {
+        if let Some(body) = &body {
+            // Do not overwrite a body a Fetch/legacy handler already set
+            // on a merged entry.
+            if entry.response_body.is_none() {
+                entry.response_body = Some(truncate(body));
+            }
+        }
+        if entry.duration_ms.is_none() {
+            entry.duration_ms = Some(started.elapsed().as_millis() as u64);
+        }
+    });
+}
+
+fn observe_failed(engine: &Arc<Engine>, observed: &ObservedTraffic, params: &Value) {
+    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(entry) = observed.lock().expect("observed lock").remove(request_id) else {
+        return;
+    };
+    let error = params
+        .get("errorText")
+        .and_then(|v| v.as_str())
+        .unwrap_or("loading failed")
+        .to_owned();
+    engine.update_traffic(entry.traffic_id, |traffic| {
+        if traffic.error.is_none() {
+            traffic.error = Some(error);
+        }
+        if traffic.duration_ms.is_none() {
+            traffic.duration_ms = Some(entry.started.elapsed().as_millis() as u64);
+        }
+    });
 }
 
 async fn handle_fetch_paused(
@@ -816,6 +1637,7 @@ async fn handle_fetch_paused(
     engine: Arc<Engine>,
     pending_actions: PendingActions,
     traffic_ids: TrafficIds,
+    observed: ObservedTraffic,
     params: Value,
 ) {
     let request_id = params
@@ -873,12 +1695,25 @@ async fn handle_fetch_paused(
     let mut view = view;
     view.response_status = status;
     view.response_headers = response_headers.clone();
+    let network_id = params
+        .get("networkId")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let observed_traffic_id = {
+        let mut map = observed.lock().expect("observed lock");
+        network_id
+            .as_deref()
+            .and_then(|id| map.remove(id))
+            .or_else(|| map.remove(&request_id))
+            .map(|entry| entry.traffic_id)
+    };
     let ctx = PausedContext {
         request_id,
         view,
         stage,
         status,
         response_headers,
+        observed_traffic_id,
     };
     resolve_fetch(&client, &engine, &pending_actions, &traffic_ids, ctx).await;
 }
@@ -935,16 +1770,26 @@ async fn resolve_fetch(
                     .lock()
                     .expect("traffic ids")
                     .remove(&ctx.request_id)
+                    .or(ctx.observed_traffic_id)
                     .unwrap_or_else(|| engine.next_traffic_id.fetch_add(1, Ordering::SeqCst))
             } else {
-                let id = engine.next_traffic_id.fetch_add(1, Ordering::SeqCst);
+                let id = ctx
+                    .observed_traffic_id
+                    .unwrap_or_else(|| engine.next_traffic_id.fetch_add(1, Ordering::SeqCst));
                 traffic_ids
                     .lock()
                     .expect("traffic ids")
                     .insert(ctx.request_id.clone(), id);
                 id
             };
-            if ctx.stage == "request" {
+            if ctx.stage == "request" && ctx.observed_traffic_id.is_some() {
+                // Merge into the Network-observed entry for this call.
+                let matched_name = claimed.as_ref().map(|(r, _)| r.name.clone());
+                engine.update_traffic(traffic_id, |entry| {
+                    entry.matched_rule = matched_name;
+                    entry.action_taken = None;
+                });
+            } else if ctx.stage == "request" {
                 engine.record(TrafficEntry {
                     id: traffic_id,
                     started_at: now_ms(),
@@ -2203,16 +3048,454 @@ async fn manual_resolution(
     );
 }
 
-/// Legacy Network interception for engines without the Fetch domain.
-/// Request-stage edits and synthetic responses are supported; response-stage
-/// patching is best-effort via rawResponse.
-async fn handle_legacy_intercepted(client: Arc<CdpClient>, engine: Arc<Engine>, params: Value) {
+/// Legacy Network interception for engines without the Fetch domain
+/// (Chrome < 59, e.g. webOS 4.6). Request-stage edits and synthetic
+/// responses via `rawResponse`; response-stage actions
+/// (PatchJson/SetStatus/SetHeaders/ModifyResponse) run at
+/// HeadersReceived using `Network.getResponseBodyForInterception` plus a
+/// rebuilt raw response carrying the new status/headers/body.
+fn legacy_response_headers(params: &Value) -> BTreeMap<String, String> {
+    match params.get("responseHeaders") {
+        Some(Value::Object(_)) => headers_from_json(params.get("responseHeaders")),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|h| {
+                Some((
+                    h.get("name")?.as_str()?.to_owned(),
+                    h.get("value")?.as_str()?.to_owned(),
+                ))
+            })
+            .collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
+fn raw_response(status: u16, headers: &BTreeMap<String, String>, body: &str) -> String {
+    let headers = rewrite_headers(headers, &BTreeMap::new(), &[], true);
+    let mut raw = format!("HTTP/1.1 {status} OK\r\n");
+    for (k, v) in &headers {
+        raw.push_str(&format!("{k}: {v}\r\n"));
+    }
+    raw.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    raw
+}
+
+struct LegacyOutcome {
+    label: String,
+    status: Option<u16>,
+    body: Option<String>,
+    error: Option<String>,
+    continued: bool,
+}
+
+impl LegacyOutcome {
+    fn continued(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            status: None,
+            body: None,
+            error: None,
+            continued: true,
+        }
+    }
+    fn answered(label: &str, status: u16, body: &str) -> Self {
+        Self {
+            label: label.into(),
+            status: Some(status),
+            body: Some(truncate(body)),
+            error: None,
+            continued: false,
+        }
+    }
+}
+
+/// Apply a request-stage action on legacy interception, filling
+/// `params_out` for `Network.continueInterceptedRequest`.
+async fn apply_legacy_request_action(
+    view: &RequestView,
+    action: &Action,
+    tctx: &TemplateContext,
+    params_out: &mut Value,
+) -> LegacyOutcome {
+    match action {
+        Action::Pass => LegacyOutcome::continued("passed"),
+        Action::Fail { error_reason } => {
+            params_out["errorReason"] = json!(error_reason);
+            let mut outcome = LegacyOutcome::answered("failed", 0, "");
+            outcome.status = None;
+            outcome.body = None;
+            outcome.error = Some(error_reason.clone());
+            outcome
+        }
+        Action::ReplaceResponse {
+            status,
+            headers,
+            body,
+            header_ops,
+        } => {
+            let body = render_template(body, tctx);
+            let headers = apply_header_ops(
+                &BTreeMap::new(),
+                &render_map(headers, tctx),
+                &[],
+                &render_ops(header_ops, tctx),
+            );
+            params_out["rawResponse"] =
+                json!(BASE64.encode(raw_response(*status, &headers, &body)));
+            LegacyOutcome::answered("response replaced", *status, &body)
+        }
+        Action::LocalFile {
+            path,
+            status,
+            headers,
+            header_ops,
+            content_type,
+            template,
+        } => match tokio::fs::read_to_string(path).await {
+            Ok(text) => {
+                let body = if *template {
+                    render_template(&text, tctx)
+                } else {
+                    text
+                };
+                let mut hdrs = apply_header_ops(
+                    &BTreeMap::new(),
+                    &render_map(headers, tctx),
+                    &[],
+                    &render_ops(header_ops, tctx),
+                );
+                hdrs.entry("content-type".into()).or_insert_with(|| {
+                    content_type
+                        .clone()
+                        .unwrap_or_else(|| content_type_for(std::path::Path::new(path)).to_owned())
+                });
+                params_out["rawResponse"] =
+                    json!(BASE64.encode(raw_response(*status, &hdrs, &body)));
+                LegacyOutcome::answered("served from local file", *status, &body)
+            }
+            Err(e) => {
+                let body = json!({"error": "local_file_missing",
+                    "message": format!("CDPInterceptor could not read the mapped file '{path}': {e}")})
+                .to_string();
+                let hdrs: BTreeMap<String, String> =
+                    [("content-type".into(), "application/json".into())]
+                        .into_iter()
+                        .collect();
+                params_out["rawResponse"] = json!(BASE64.encode(raw_response(502, &hdrs, &body)));
+                let mut outcome = LegacyOutcome::answered("local file missing", 502, &body);
+                outcome.error = Some(format!("Local file '{path}' could not be read: {e}"));
+                outcome
+            }
+        },
+        Action::LocalDirectory {
+            dir,
+            status,
+            headers,
+        } => {
+            let mut file_path = std::path::PathBuf::from(dir);
+            for segment in view.path().split('/') {
+                if segment.is_empty() || segment == "." || segment == ".." {
+                    continue;
+                }
+                file_path.push(segment);
+            }
+            if file_path.is_dir() {
+                file_path.push("index.html");
+            }
+            match tokio::fs::read_to_string(&file_path).await {
+                Ok(body) => {
+                    let mut hdrs = render_map(headers, tctx);
+                    hdrs.entry("content-type".into())
+                        .or_insert_with(|| content_type_for(&file_path).to_owned());
+                    params_out["rawResponse"] =
+                        json!(BASE64.encode(raw_response(*status, &hdrs, &body)));
+                    LegacyOutcome::answered("served from local folder", *status, &body)
+                }
+                Err(e) => {
+                    let body = json!({"error": "local_file_not_found",
+                        "message": format!("No file for {} under '{dir}': {e}", view.path())})
+                    .to_string();
+                    let hdrs: BTreeMap<String, String> =
+                        [("content-type".into(), "application/json".into())]
+                            .into_iter()
+                            .collect();
+                    params_out["rawResponse"] =
+                        json!(BASE64.encode(raw_response(404, &hdrs, &body)));
+                    let mut outcome = LegacyOutcome::answered("local file not found", 404, &body);
+                    outcome.error = Some(format!(
+                        "Directory mapping: {} not found under '{dir}'",
+                        view.path()
+                    ));
+                    outcome
+                }
+            }
+        }
+        Action::RemoteMap {
+            base_url,
+            url_template,
+            forward_method,
+            forward_headers,
+            forward_body,
+            timeout_ms,
+            fallback,
+            fallback_status,
+            fallback_body,
+        } => {
+            let target = match (url_template, base_url) {
+                (Some(t), _) if !t.is_empty() => render_template(t, tctx),
+                (_, Some(base)) => {
+                    let query = view.query();
+                    format!(
+                        "{}{}{}",
+                        render_template(base, tctx).trim_end_matches('/'),
+                        view.path(),
+                        if query.is_empty() {
+                            String::new()
+                        } else {
+                            format!("?{query}")
+                        }
+                    )
+                }
+                _ => view.url.clone(),
+            };
+            let method = if *forward_method {
+                view.method.clone()
+            } else {
+                "GET".into()
+            };
+            let mut req_headers = BTreeMap::new();
+            if *forward_headers {
+                for (k, v) in &view.headers {
+                    if !["host", "content-length", "connection"]
+                        .contains(&k.to_ascii_lowercase().as_str())
+                    {
+                        req_headers.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let req_body = if *forward_body {
+                view.body.as_deref()
+            } else {
+                None
+            };
+            match fetch_remote(&method, &target, &req_headers, req_body, *timeout_ms).await {
+                Ok((status, headers, body)) => {
+                    params_out["rawResponse"] =
+                        json!(BASE64.encode(raw_response(status, &headers, &body)));
+                    let mut outcome =
+                        LegacyOutcome::answered("mapped to remote API", status, &body);
+                    outcome.label = format!("mapped to remote API ({target})");
+                    outcome
+                }
+                Err(e) => match fallback.as_str() {
+                    "pass_original" => {
+                        let mut outcome =
+                            LegacyOutcome::continued("remote mapping failed; original passed");
+                        outcome.error = Some(format!("Remote mapping to {target} failed ({e})"));
+                        outcome
+                    }
+                    "local" => {
+                        let body = render_template(fallback_body, tctx);
+                        let hdrs: BTreeMap<String, String> =
+                            [("content-type".into(), "application/json".into())]
+                                .into_iter()
+                                .collect();
+                        params_out["rawResponse"] =
+                            json!(BASE64.encode(raw_response(*fallback_status, &hdrs, &body)));
+                        let mut outcome = LegacyOutcome::answered(
+                            "remote mapping failed; local fallback served",
+                            *fallback_status,
+                            &body,
+                        );
+                        outcome.error = Some(format!("Remote mapping to {target} failed: {e}"));
+                        outcome
+                    }
+                    _ => {
+                        params_out["errorReason"] = json!("ConnectionFailed");
+                        let mut outcome = LegacyOutcome::answered("remote mapping failed", 0, "");
+                        outcome.status = None;
+                        outcome.body = None;
+                        outcome.error = Some(format!("Remote mapping to {target} failed: {e}"));
+                        outcome
+                    }
+                },
+            }
+        }
+        Action::ModifyRequest {
+            method,
+            url,
+            headers,
+            body,
+            remove_headers,
+            header_ops,
+            find_replace,
+            body_file,
+            set_query,
+            remove_query,
+        } => {
+            if let Some(method) = method {
+                params_out["method"] = json!(method);
+            }
+            let mut new_url = url.as_ref().map(|u| render_template(u, tctx));
+            if !set_query.is_empty() || !remove_query.is_empty() {
+                let base = new_url.clone().unwrap_or_else(|| view.url.clone());
+                if let Ok(mut parsed) = url::Url::parse(&base) {
+                    let kept: Vec<(String, String)> = parsed
+                        .query_pairs()
+                        .filter(|(name, _)| {
+                            !remove_query.iter().any(|r| r.eq_ignore_ascii_case(name))
+                                && !set_query.keys().any(|k| k.eq_ignore_ascii_case(name))
+                        })
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect();
+                    {
+                        let mut pairs = parsed.query_pairs_mut();
+                        pairs.clear();
+                        for (k, v) in &kept {
+                            pairs.append_pair(k, v);
+                        }
+                        for (k, v) in set_query {
+                            pairs.append_pair(k, &render_template(v, tctx));
+                        }
+                    }
+                    new_url = Some(parsed.to_string());
+                }
+            }
+            if let Some(url) = new_url {
+                params_out["url"] = json!(url);
+            }
+            let merged = apply_header_ops(
+                &view.headers,
+                &render_map(headers, tctx),
+                remove_headers,
+                &render_ops(header_ops, tctx),
+            );
+            params_out["headers"] = json!(merged);
+            let mut new_body = body.as_ref().map(|b| render_template(b, tctx));
+            if let Some(path) = body_file {
+                if let Ok(text) = tokio::fs::read_to_string(path).await {
+                    new_body = Some(render_template(&text, tctx));
+                }
+            }
+            let body = new_body.or_else(|| view.body.clone());
+            if let Some(body) = body {
+                params_out["postData"] = json!(apply_find_replace(&body, find_replace));
+            }
+            LegacyOutcome::continued("request modified")
+        }
+        Action::Redirect { url } => {
+            params_out["url"] = json!(render_template(url, tctx));
+            LegacyOutcome::continued("redirected")
+        }
+        // Response-stage actions are deferred to HeadersReceived by the
+        // caller; pipelines/sequences are resolved before this point.
+        _ => LegacyOutcome::continued("passed"),
+    }
+}
+
+/// Transform a real backend response for a legacy response-stage action.
+fn transform_legacy_response(
+    action: &Action,
+    tctx: &TemplateContext,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    body: &str,
+) -> Result<(u16, BTreeMap<String, String>, String), String> {
+    match action {
+        Action::Pass => Ok((status, headers.clone(), body.to_owned())),
+        Action::PatchJson { ops } => Ok((
+            status,
+            headers.clone(),
+            patch_json_body(body, ops).map_err(|e| e.to_string())?,
+        )),
+        Action::SetStatus { status: new } => Ok((*new, headers.clone(), body.to_owned())),
+        Action::SetHeaders {
+            headers: set,
+            remove,
+            header_ops,
+        } => Ok((
+            status,
+            apply_header_ops(
+                headers,
+                &render_map(set, tctx),
+                remove,
+                &render_ops(header_ops, tctx),
+            ),
+            body.to_owned(),
+        )),
+        Action::ModifyResponse {
+            status: new_status,
+            headers: set,
+            remove_headers,
+            header_ops,
+            body: new_body,
+            patch_ops,
+            find_replace,
+        } => {
+            let mut body = new_body
+                .as_ref()
+                .map(|b| render_template(b, tctx))
+                .unwrap_or_else(|| body.to_owned());
+            if !patch_ops.is_empty() {
+                body = patch_json_body(&body, patch_ops).map_err(|e| e.to_string())?;
+            }
+            if !find_replace.is_empty() {
+                body = apply_find_replace(&body, find_replace);
+            }
+            Ok((
+                new_status.unwrap_or(status),
+                apply_header_ops(
+                    headers,
+                    &render_map(set, tctx),
+                    remove_headers,
+                    &render_ops(header_ops, tctx),
+                ),
+                body,
+            ))
+        }
+        Action::ReplaceResponse {
+            status: new_status,
+            headers: set,
+            body: new_body,
+            header_ops,
+        } => Ok((
+            *new_status,
+            apply_header_ops(
+                &BTreeMap::new(),
+                &render_map(set, tctx),
+                &[],
+                &render_ops(header_ops, tctx),
+            ),
+            render_template(new_body, tctx),
+        )),
+        other => Err(format!(
+            "action '{}' cannot run at the legacy response stage",
+            other.label()
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_legacy_intercepted(
+    client: Arc<CdpClient>,
+    engine: Arc<Engine>,
+    pending_actions: PendingActions,
+    traffic_ids: TrafficIds,
+    observed: ObservedTraffic,
+    params: Value,
+) {
     let interception_id = params
         .get("interceptionId")
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_owned();
     let request = params.get("request").cloned().unwrap_or(Value::Null);
+    let response_status = params
+        .get("responseStatusCode")
+        .and_then(|v| v.as_u64())
+        .map(|s| s as u16);
+    let is_response = response_status.is_some();
+    let response_headers = legacy_response_headers(&params);
     let view = RequestView {
         method: request
             .get("method")
@@ -2233,15 +3516,40 @@ async fn handle_legacy_intercepted(client: Arc<CdpClient>, engine: Arc<Engine>, 
             .get("resourceType")
             .and_then(|v| v.as_str())
             .map(str::to_owned),
-        response_status: params
-            .get("responseStatusCode")
-            .and_then(|v| v.as_u64())
-            .map(|s| s as u16),
-        response_headers: BTreeMap::new(),
+        response_status,
+        response_headers: response_headers.clone(),
     };
-    let is_response = params.get("responseStatusCode").is_some();
-    let traffic_id = engine.next_traffic_id.fetch_add(1, Ordering::SeqCst);
-    if !is_response {
+    // Merge into a Network-observed entry for the same call if one exists
+    // (simulator / engines where the ids line up); never duplicate.
+    let observed_traffic_id = observed
+        .lock()
+        .expect("observed lock")
+        .remove(&interception_id)
+        .map(|entry| entry.traffic_id);
+    let traffic_id = if is_response {
+        traffic_ids
+            .lock()
+            .expect("traffic ids")
+            .remove(&interception_id)
+            .or(observed_traffic_id)
+            .unwrap_or_else(|| engine.next_traffic_id.fetch_add(1, Ordering::SeqCst))
+    } else {
+        let id = observed_traffic_id
+            .unwrap_or_else(|| engine.next_traffic_id.fetch_add(1, Ordering::SeqCst));
+        traffic_ids
+            .lock()
+            .expect("traffic ids")
+            .insert(interception_id.clone(), id);
+        id
+    };
+    let already_recorded = observed_traffic_id.is_some()
+        || engine
+            .traffic
+            .lock()
+            .expect("traffic lock")
+            .iter()
+            .any(|e| e.id == traffic_id);
+    if !already_recorded {
         engine.record(TrafficEntry {
             id: traffic_id,
             started_at: now_ms(),
@@ -2249,14 +3557,14 @@ async fn handle_legacy_intercepted(client: Arc<CdpClient>, engine: Arc<Engine>, 
             url: view.url.clone(),
             host: view.host(),
             path: view.path(),
-            status: None,
+            status: response_status,
             resource_type: view.resource_type.clone(),
             duration_ms: None,
             matched_rule: None,
             action_taken: None,
             request_headers: redact_headers(&view.headers),
             request_body: view.body.as_deref().map(truncate),
-            response_headers: BTreeMap::new(),
+            response_headers: redact_headers(&response_headers),
             response_body: None,
             original_response_body: None,
             stage_badges: Vec::new(),
@@ -2267,141 +3575,458 @@ async fn handle_legacy_intercepted(client: Arc<CdpClient>, engine: Arc<Engine>, 
             websocket: false,
         });
     }
-    let matched = {
-        let rules = engine.rules.read().expect("rules lock");
-        rules.first_match(&view).cloned()
+
+    // Stored response-stage action (claimed at request stage), or a fresh
+    // match. At HeadersReceived only response-relevant rules match fresh,
+    // so a request-stage rule never fires twice for one call.
+    let stored = if is_response {
+        pending_actions
+            .lock()
+            .expect("pending actions")
+            .remove(&interception_id)
+    } else {
+        None
     };
+    let (rule, action, captures) = match stored {
+        Some((rule, action, _tid, captures)) => (Some(rule), Some(action), captures),
+        None => {
+            let matched = {
+                let rules = engine.rules.read().expect("rules lock");
+                rules
+                    .candidates()
+                    .into_iter()
+                    .filter(|r| {
+                        !is_response
+                            || !r.matcher.response_statuses.is_empty()
+                            || !r.matcher.response_status_classes.is_empty()
+                            || r.action.needs_response_stage()
+                    })
+                    .find(|r| r.matcher.matches(&view))
+                    .cloned()
+            };
+            match matched {
+                None => (None, None, BTreeMap::new()),
+                Some(rule) => {
+                    delay_for_rule(&rule).await;
+                    match engine.claim_rule(&rule) {
+                        None => {
+                            let _ = client
+                                .call(
+                                    "Network.continueInterceptedRequest",
+                                    json!({"interceptionId": interception_id}),
+                                )
+                                .await;
+                            let name = rule.name.clone();
+                            engine.update_traffic(traffic_id, |entry| {
+                                entry.matched_rule = Some(name);
+                                entry.action_taken =
+                                    Some("passed (cut-off reached, legacy)".into());
+                                if is_response {
+                                    entry.status = response_status;
+                                }
+                            });
+                            return;
+                        }
+                        Some(hit) => {
+                            let captures = rule.matcher.captures(&view);
+                            let action = rule.action.resolve(hit);
+                            (Some(rule), Some(action), captures)
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     let mut params_out = json!({"interceptionId": interception_id});
-    let mut label = "passed (legacy)".to_owned();
-    if let Some(rule) = matched {
-        delay_for_rule(&rule).await;
-        let Some(hit) = engine.claim_rule(&rule) else {
+    let Some(rule) = rule else {
+        let _ = client
+            .call("Network.continueInterceptedRequest", params_out)
+            .await;
+        engine.update_traffic(traffic_id, |entry| {
+            if entry.action_taken.is_none()
+                || entry.action_taken.as_deref() == Some("passed (not intercepted)")
+            {
+                entry.action_taken = Some("passed (legacy)".into());
+            }
+            if is_response {
+                entry.status = response_status;
+                if !response_headers.is_empty() {
+                    entry.response_headers = redact_headers(&response_headers);
+                }
+            }
+        });
+        return;
+    };
+    let action = action.unwrap_or(Action::Pass);
+    let tctx = TemplateContext::from_request(&view, captures.clone());
+    let rule_name = rule.name.clone();
+
+    if !is_response {
+        // Pipeline: request step now, response step stored for
+        // HeadersReceived. Pure response actions defer entirely.
+        let (request_action, response_action) = match &action {
+            Action::Pipeline { request, response } => {
+                (request.as_deref().cloned(), response.as_deref().cloned())
+            }
+            other if other.needs_response_stage() => (None, Some(other.clone())),
+            other => (Some(other.clone()), None),
+        };
+        if let Some(response_action) = response_action {
+            pending_actions.lock().expect("pending actions").insert(
+                interception_id.clone(),
+                (rule.clone(), response_action, traffic_id, captures),
+            );
+        }
+        let outcome = match &request_action {
+            Some(request_action) => {
+                apply_legacy_request_action(&view, request_action, &tctx, &mut params_out).await
+            }
+            None => LegacyOutcome::continued("awaiting response"),
+        };
+        if !outcome.continued {
+            pending_actions
+                .lock()
+                .expect("pending actions")
+                .remove(&interception_id);
+            traffic_ids
+                .lock()
+                .expect("traffic ids")
+                .remove(&interception_id);
+        }
+        let label = if outcome.continued
+            && pending_actions
+                .lock()
+                .expect("pending")
+                .contains_key(&interception_id)
+        {
+            format!("{} (legacy, awaiting response)", action.label())
+        } else {
+            format!("{} (legacy)", outcome.label)
+        };
+        let _ = client
+            .call("Network.continueInterceptedRequest", params_out)
+            .await;
+        engine.update_traffic(traffic_id, |entry| {
+            entry.matched_rule = Some(rule_name);
+            entry.action_taken = Some(label);
+            if outcome.status.is_some() {
+                entry.status = outcome.status;
+            }
+            if outcome.body.is_some() {
+                entry.response_body = outcome.body.clone();
+            }
+            if outcome.error.is_some() {
+                entry.error = outcome.error.clone();
+            }
+            if !entry.stage_badges.contains(&"request".to_owned()) {
+                entry.stage_badges.push("request".into());
+            }
+        });
+        return;
+    }
+
+    // HeadersReceived: fetch the real body, transform, rebuild raw.
+    let old_status = response_status.unwrap_or(200);
+    let body_result = client
+        .call(
+            "Network.getResponseBodyForInterception",
+            json!({"interceptionId": interception_id}),
+        )
+        .await
+        .and_then(|result| {
+            let raw = result
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            if result
+                .get("base64Encoded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                BASE64
+                    .decode(&raw)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .map_err(|e| e.to_string())
+            } else {
+                Ok(raw)
+            }
+        });
+    let original_body = match body_result {
+        Ok(body) => body,
+        Err(e) => {
+            // No body, no rebuild: pass the original, labelled clearly.
             let _ = client
                 .call("Network.continueInterceptedRequest", params_out)
                 .await;
             engine.update_traffic(traffic_id, |entry| {
-                entry.action_taken = Some("passed (cut-off reached, legacy)".into());
+                entry.matched_rule = Some(rule_name);
+                entry.action_taken = Some(format!(
+                    "{} (legacy — body unavailable, original passed)",
+                    action.label()
+                ));
+                entry.status = Some(old_status);
+                entry.response_headers = redact_headers(&response_headers);
+                entry.error = Some(format!(
+                    "Network.getResponseBodyForInterception failed: {e}"
+                ));
+                if !entry.stage_badges.contains(&"response".to_owned()) {
+                    entry.stage_badges.push("response".into());
+                }
             });
             return;
-        };
-        let action = rule.action.resolve(hit);
-        let tctx = TemplateContext::from_request(&view, rule.matcher.captures(&view));
-        label = format!("{} (legacy)", action.label());
-        match action {
-            Action::Fail { error_reason } => {
-                params_out["errorReason"] = json!(error_reason);
-            }
-            Action::ReplaceResponse {
-                status,
-                headers,
-                body,
-                header_ops,
-            } => {
-                let body = render_template(&body, &tctx);
-                let headers = apply_header_ops(
-                    &BTreeMap::new(),
-                    &render_map(&headers, &tctx),
-                    &[],
-                    &render_ops(&header_ops, &tctx),
-                );
-                let mut raw = format!("HTTP/1.1 {status} OK\r\n");
-                for (k, v) in &headers {
-                    raw.push_str(&format!("{k}: {v}\r\n"));
-                }
-                raw.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-                params_out["rawResponse"] = json!(BASE64.encode(raw));
-            }
-            Action::LocalFile { path, status, .. } => {
-                let body = tokio::fs::read_to_string(&path).await.unwrap_or_else(|e| {
-                    json!({"error": "local_file_missing", "message": e.to_string()}).to_string()
-                });
-                let raw = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{body}",
-                    content_type_for(std::path::Path::new(&path)),
-                    body.len()
-                );
-                params_out["rawResponse"] = json!(BASE64.encode(raw));
-            }
-            Action::RemoteMap {
-                base_url,
-                url_template,
-                timeout_ms,
-                ..
-            } => {
-                let target = match (&url_template, &base_url) {
-                    (Some(t), _) if !t.is_empty() => render_template(t, &tctx),
-                    (_, Some(base)) => format!(
-                        "{}{}",
-                        render_template(base, &tctx).trim_end_matches('/'),
-                        view.path()
-                    ),
-                    _ => view.url.clone(),
-                };
-                if let Ok((status, headers, body)) = fetch_remote(
-                    &view.method,
-                    &target,
-                    &BTreeMap::new(),
-                    view.body.as_deref(),
-                    timeout_ms,
-                )
-                .await
-                {
-                    let mut raw = format!("HTTP/1.1 {status} OK\r\n");
-                    for (k, v) in &headers {
-                        if !k.eq_ignore_ascii_case("content-length") {
-                            raw.push_str(&format!("{k}: {v}\r\n"));
-                        }
-                    }
-                    raw.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-                    params_out["rawResponse"] = json!(BASE64.encode(raw));
-                }
-            }
-            Action::ModifyRequest {
-                method,
-                url,
-                headers,
-                body,
-                remove_headers,
-                header_ops,
-                find_replace,
-                ..
-            } => {
-                if let Some(method) = method {
-                    params_out["method"] = json!(method);
-                }
-                if let Some(url) = url {
-                    params_out["url"] = json!(render_template(&url, &tctx));
-                }
-                let merged = apply_header_ops(
-                    &view.headers,
-                    &render_map(&headers, &tctx),
-                    &remove_headers,
-                    &render_ops(&header_ops, &tctx),
-                );
-                params_out["headers"] = json!(merged);
-                let body = body
-                    .map(|b| render_template(&b, &tctx))
-                    .or_else(|| view.body.clone());
-                if let Some(body) = body {
-                    params_out["postData"] = json!(apply_find_replace(&body, &find_replace));
-                }
-            }
-            Action::Redirect { url } => {
-                params_out["url"] = json!(render_template(&url, &tctx));
-            }
-            _ => {}
         }
-    }
-    let _ = client
-        .call("Network.continueInterceptedRequest", params_out)
-        .await;
-    engine.update_traffic(traffic_id, |entry| {
-        entry.action_taken = Some(label);
-        if is_response {
-            entry.status = params
-                .get("responseStatusCode")
-                .and_then(|v| v.as_u64())
-                .map(|s| s as u16);
+    };
+    let transformed = transform_legacy_response(
+        &action,
+        &tctx,
+        old_status,
+        &response_headers,
+        &original_body,
+    )
+    .and_then(|(status, headers, body)| {
+        if rule.script_enabled && (rule.script_stage == "response" || rule.script_stage == "both") {
+            let out = run_script(
+                &rule.script,
+                &view.method,
+                &view.url,
+                Some(status),
+                &headers,
+                Some(&body),
+            )?;
+            Ok((
+                out.status.unwrap_or(status),
+                if out.headers.is_empty() {
+                    headers
+                } else {
+                    out.headers
+                },
+                out.body.unwrap_or(body),
+            ))
+        } else {
+            Ok((status, headers, body))
         }
     });
+    match transformed {
+        Ok((status, headers, body)) => {
+            params_out["rawResponse"] = json!(BASE64.encode(raw_response(status, &headers, &body)));
+            let _ = client
+                .call("Network.continueInterceptedRequest", params_out)
+                .await;
+            engine.update_traffic(traffic_id, |entry| {
+                entry.matched_rule = Some(rule_name);
+                entry.action_taken = Some(format!("{} (legacy)", action.label()));
+                entry.status = Some(status);
+                entry.response_headers = redact_headers(&headers);
+                entry.response_body = Some(truncate(&body));
+                entry.original_response_body = Some(truncate(&original_body));
+                if !entry.stage_badges.contains(&"response".to_owned()) {
+                    entry.stage_badges.push("response".into());
+                }
+            });
+        }
+        Err(e) => {
+            let _ = client
+                .call("Network.continueInterceptedRequest", params_out)
+                .await;
+            engine.update_traffic(traffic_id, |entry| {
+                entry.matched_rule = Some(rule_name);
+                entry.action_taken = Some(format!(
+                    "{} failed; original served (legacy)",
+                    action.label()
+                ));
+                entry.status = Some(old_status);
+                entry.response_headers = redact_headers(&response_headers);
+                entry.response_body = Some(truncate(&original_body));
+                entry.original_response_body = Some(truncate(&original_body));
+                entry.error = Some(e);
+                if !entry.stage_badges.contains(&"response".to_owned()) {
+                    entry.stage_badges.push("response".into());
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{builtin_ruleset, Matcher};
+
+    fn url_patterns(patterns: &[Value]) -> Vec<&str> {
+        patterns
+            .iter()
+            .filter_map(|p| p.get("urlPattern").and_then(|v| v.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn fetch_patterns_empty_by_default() {
+        // Regression (v0.4.3): a fresh connection paused every request
+        // because "no rules" fell through to urlPattern "*".
+        let engine = Engine::new(RuleSet::default());
+        assert!(fetch_patterns(&engine).is_empty());
+        assert!(legacy_patterns(&engine).is_empty());
+        // Built-in example scenarios ship disabled, so they intercept
+        // nothing until the user turns one on.
+        let engine = Engine::new(builtin_ruleset());
+        assert!(builtin_ruleset().candidates().is_empty());
+        assert!(fetch_patterns(&engine).is_empty());
+    }
+
+    #[test]
+    fn fetch_patterns_narrow_with_host_rule() {
+        let rule = Rule {
+            id: "host-rule".into(),
+            name: "host-rule".into(),
+            matcher: Matcher {
+                host_contains: "api.example.com".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let engine = Engine::new(RuleSet {
+            version: 3,
+            scenarios: Vec::new(),
+            rules: vec![rule],
+        });
+        let patterns = fetch_patterns(&engine);
+        assert_eq!(patterns.len(), 2, "request + response stage: {patterns:?}");
+        assert!(url_patterns(&patterns)
+            .iter()
+            .all(|p| *p == "*api.example.com*"));
+        let legacy = legacy_patterns(&engine);
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[0]["interceptionStage"], json!("Request"));
+        assert_eq!(legacy[1]["interceptionStage"], json!("HeadersReceived"));
+    }
+
+    #[test]
+    fn parse_chrome_major_from_product_and_user_agent() {
+        assert_eq!(parse_chrome_major("Chrome/53.0.2785.0"), Some(53));
+        assert_eq!(
+            parse_chrome_major(
+                "Mozilla/5.0 (SMART-TV) AppleWebKit/537.36 Chrome/53.0.2785.0 Safari/537.36"
+            ),
+            Some(53)
+        );
+        assert_eq!(parse_chrome_major("Chrome/108.0.5359.0 (webOS)"), Some(108));
+        assert_eq!(parse_chrome_major("SimulatedTV/1.0 webos"), None);
+    }
+
+    #[test]
+    fn host_path_wildcard_rule_matches_intigral_login_codes() {
+        // The exact real-TV rule that never fired on webOS 4.6 (v0.4.4).
+        let rule = Rule {
+            id: "login-codes".into(),
+            name: "login codes malformed".into(),
+            matcher: Matcher {
+                methods: vec!["GET".into()],
+                host_contains: "stg-micro-api.intigral-ott.net".into(),
+                path_glob: "/identity-v2/v2/login/codes/*".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let view = RequestView {
+            method: "GET".into(),
+            url: "https://stg-micro-api.intigral-ott.net/identity-v2/v2/login/codes/abc".into(),
+            ..Default::default()
+        };
+        assert!(
+            rule.matcher.matches(&view),
+            "{:?}",
+            rule.matcher.explain(&view)
+        );
+        let engine = Engine::new(RuleSet {
+            version: 3,
+            scenarios: Vec::new(),
+            rules: vec![rule],
+        });
+        let patterns = fetch_patterns(&engine);
+        assert!(
+            url_patterns(&patterns)
+                .iter()
+                .all(|p| *p == "*stg-micro-api.intigral-ott.net*"),
+            "{patterns:?}"
+        );
+        assert!(url_matches_patterns(&patterns, &view.url));
+        assert!(url_matches_patterns(&legacy_patterns(&engine), &view.url));
+        assert!(!url_matches_patterns(
+            &patterns,
+            "https://api.example.com/api/catalog"
+        ));
+    }
+
+    #[test]
+    fn legacy_response_transforms_patch_status_headers() {
+        let tctx = TemplateContext::from_request(&RequestView::default(), BTreeMap::new());
+        let headers: BTreeMap<String, String> =
+            [("content-type".into(), "application/json".into())]
+                .into_iter()
+                .collect();
+        let body = r#"{"premium":false}"#;
+        let (status, _, patched) = transform_legacy_response(
+            &Action::PatchJson {
+                ops: vec![crate::rules::PatchOp {
+                    op: "set".into(),
+                    path: "$.premium".into(),
+                    value: json!(true),
+                }],
+            },
+            &tctx,
+            200,
+            &headers,
+            body,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert!(patched.contains("\"premium\":true"), "{patched}");
+        let (status, _, _) = transform_legacy_response(
+            &Action::SetStatus { status: 503 },
+            &tctx,
+            200,
+            &headers,
+            body,
+        )
+        .unwrap();
+        assert_eq!(status, 503);
+        let (_, headers, _) = transform_legacy_response(
+            &Action::SetHeaders {
+                headers: [("x-legacy".into(), "yes".into())].into_iter().collect(),
+                remove: Vec::new(),
+                header_ops: Vec::new(),
+            },
+            &tctx,
+            200,
+            &headers,
+            body,
+        )
+        .unwrap();
+        assert_eq!(headers.get("x-legacy").map(String::as_str), Some("yes"));
+        // Raw rebuild carries status + headers + correct length.
+        let raw = raw_response(201, &headers, &patched);
+        assert!(raw.starts_with("HTTP/1.1 201 OK\r\n"), "{raw}");
+        assert!(raw.contains("x-legacy: yes\r\n"), "{raw}");
+        assert!(
+            raw.contains(&format!("Content-Length: {}\r\n", patched.len())),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn fetch_patterns_star_with_breakpoint_or_tool() {
+        let engine = Engine::new(RuleSet::default());
+        engine.breakpoints.write().expect("bp lock").request = true;
+        let patterns = fetch_patterns(&engine);
+        assert_eq!(patterns.len(), 2);
+        assert!(url_patterns(&patterns).iter().all(|p| *p == "*"));
+
+        let engine = Engine::new(RuleSet::default());
+        engine.tools.write().expect("tools lock").no_cache = true;
+        let patterns = fetch_patterns(&engine);
+        assert_eq!(patterns.len(), 2);
+        assert!(url_patterns(&patterns).iter().all(|p| *p == "*"));
+    }
 }
