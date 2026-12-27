@@ -309,6 +309,10 @@ Bug reports, device reports, docs fixes, and code are all welcome — especially
 
 Found a security issue? Please don't open a public issue — see [SECURITY.md](SECURITY.md).
 
+## Code signing
+
+Windows releases are Authenticode-signed through SignPath Foundation so SmartScreen and corporate antivirus agents can verify the publisher. Free code signing provided by SignPath.io, certificate by SignPath Foundation. Only binaries built by this repository's release workflow from tagged source are signed, and every signing request needs approval by the named approver. Details and setup: [docs/signing.md](docs/signing.md).
+
 ## Licence
 
 Apache License 2.0 — see [LICENSE](LICENSE). In short: use it, modify it, ship it (including commercially), keep the licence/attribution notices, and no warranty.
