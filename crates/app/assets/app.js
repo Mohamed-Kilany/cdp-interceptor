@@ -180,8 +180,10 @@ const ui = {
   undoStack: [],            // snapshots of {rules, scenarios} before each edit
   servletDirty: false,
   // v0.3
-  trafficView: "sequence",  // sequence | structure | timeline
-  structureOpen: true,      // Charles-style structure tree pane
+  trafficMode: "sequence",  // Charles switch: structure | sequence (exclusive)
+  trafficTimeline: false,   // timeline bars inside sequence mode
+  inspectorTab: "overview", // overview | request | response | json | raw
+  splitRatio: { structure: 32, sequence: 46 }, // left-pane % per mode
   flowExpr: "", flowMatches: null, flowMatchesFor: null, flowError: "",
   browserCatalog: null,     // {browsers, presets, throttle_presets} from /api/browsers
   browserCatalogLoading: false,
@@ -1274,16 +1276,17 @@ function renderTraffic() {
     "#" + $("#traffic-filter").value + "#" + $("#traffic-method").value +
     "#" + $("#traffic-status").value + "#" + ui.selectedTrafficId +
     "#" + state.connection.status + "#" + state.rules.length +
-    "#" + ui.trafficView + "#" + ($("#flow-filter") ? $("#flow-filter").value : "") +
+    "#" + ui.trafficMode + (ui.trafficTimeline ? "-timeline" : "") + "#" + ($("#flow-filter") ? $("#flow-filter").value : "") +
     "#" + (ui.flowMatchesFor || "") + ":" + (ui.flowMatches ? ui.flowMatches.size : -1) +
     "#" + focusHostsList().join(",") + "#" + JSON.stringify(state.saved_filters) +
-    "#" + (ui.structureOpen ? "tree" : "notree");
+    "#" + ui.inspectorTab;
   if (unchanged("traffic", signature)) { renderTrafficDetail(); return; }
   const items = filteredTraffic().slice().reverse(); // newest first
   const body = $("#traffic-body");
   const empty = $("#traffic-empty");
 
   renderSavedFilterChips();
+  applyTrafficMode();
   renderStructureTree();
   const flowVal = $("#flow-filter") ? $("#flow-filter").value.trim() : "";
   $("#traffic-meta").textContent = state.traffic.length === 0 ? "" :
@@ -1349,21 +1352,53 @@ function renderTraffic() {
 }
 
 
-/* Charles-style structure tree: host -> first path segment -> path,
-   with counts. Clicking a node filters the sequence table. */
+/* Charles Structure mode: host -> segment -> path -> requests.
+   Exclusive with Sequence; selecting a leaf fills the inspector. */
+function applyTrafficMode() {
+  const layout = $("#traffic-layout");
+  if (!layout) return;
+  layout.dataset.mode = ui.trafficMode;
+  layout.dataset.inspector = ui.inspectorTab;
+  layout.style.setProperty("--traffic-left",
+    (ui.splitRatio[ui.trafficMode] || 40) + "%");
+  const tree = $("#structure-pane");
+  const seq = $("#sequence-pane");
+  if (tree) tree.hidden = ui.trafficMode !== "structure";
+  if (seq) seq.hidden = ui.trafficMode !== "sequence";
+  $$("[data-traffic-mode]").forEach((b) => {
+    const active = b.dataset.trafficMode === ui.trafficMode;
+    b.classList.toggle("is-active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+  $$("[data-inspector-tab]").forEach((b) => {
+    const active = b.dataset.inspectorTab === ui.inspectorTab;
+    b.classList.toggle("is-active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
+  const detail = $("#traffic-detail");
+  const splitter = $("#traffic-splitter");
+  const hasDetail = detail && !detail.hidden;
+  layout.classList.toggle("has-detail", !!hasDetail);
+  if (splitter) splitter.hidden = !hasDetail;
+}
+function setTrafficMode(mode) {
+  if (mode !== "structure" && mode !== "sequence") return;
+  ui.trafficMode = mode;
+  try { localStorage.setItem("cdp-traffic-mode", mode); } catch (e) {}
+  delete renderSignatures.traffic;
+  renderTraffic();
+}
 function renderStructureTree() {
   const pane = $("#structure-pane");
   const tree = $("#structure-tree");
-  if (!pane || !tree) return;
-  pane.hidden = !ui.structureOpen;
-  if (!ui.structureOpen) return;
-  const active = $("#traffic-filter").value.trim();
-  if (state.traffic.length === 0) {
+  if (!pane || !tree || ui.trafficMode !== "structure") return;
+  const items = filteredTraffic();
+  if (items.length === 0) {
     tree.innerHTML = '<p class="structure-empty">No traffic yet.</p>';
     return;
   }
   const hosts = new Map();
-  for (const item of state.traffic) {
+  for (const item of items) {
     const host = item.host || hostOf(item.url) || "(no host)";
     const path = (item.path || pathOf(item.url) || "/").split("?")[0];
     const seg = "/" + (path.split("/").filter(Boolean)[0] || "");
@@ -1371,22 +1406,32 @@ function renderStructureTree() {
     const h = hosts.get(host); h.count += 1;
     if (!h.segs.has(seg)) h.segs.set(seg, { count: 0, paths: new Map() });
     const g = h.segs.get(seg); g.count += 1;
-    g.paths.set(path, (g.paths.get(path) || 0) + 1);
+    if (!g.paths.has(path)) g.paths.set(path, []);
+    g.paths.get(path).push(item);
   }
-  const node = (label, filter, count, cls) =>
-    '<button type="button" class="tree-node ' + cls +
-    (active === filter ? " is-active" : "") + '" data-tree-filter="' + esc(filter) +
-    '" title="Filter sequence to ' + esc(filter) + '"><span class="tree-label">' +
-    esc(label) + '</span><span class="tree-count">' + count + "</span></button>";
+  const head = (label, count, cls) =>
+    '<span class="tree-node ' + cls + '"><span class="tree-label">' + esc(label) +
+    '</span><span class="tree-count">' + count + "</span></span>";
+  const leaf = (item) => {
+    const method = String(item.method || "GET").toUpperCase();
+    return '<button type="button" class="tree-leaf' +
+      (sameId(item.id, ui.selectedTrafficId) ? " is-selected" : "") +
+      '" data-traffic-id="' + esc(item.id) + '" title="' +
+      esc(method + " " + (item.url || "")) + '">' +
+      '<span class="method-badge method-' + esc(method) + '">' + esc(method) + "</span> " +
+      statusBadge(item) +
+      '<span class="tree-leaf-meta">' + esc(formatDuration(item.duration_ms)) + "</span></button>";
+  };
   tree.innerHTML = Array.from(hosts.entries()).sort().map(([host, h]) =>
-    '<details class="tree-host" open><summary>' + node(host, host, h.count, "tree-node--host") +
+    '<details class="tree-host" open><summary>' + head(host, h.count, "tree-node--host") +
     "</summary>" +
     Array.from(h.segs.entries()).sort().map(([seg, g]) =>
       '<details class="tree-seg" open><summary>' +
-      node(seg === "/" ? "/ (root)" : seg, host + (seg === "/" ? "/" : seg), g.count, "tree-node--seg") +
-      "</summary>" +
-      Array.from(g.paths.entries()).sort().map(([path, n]) =>
-        node(path, host + path, n, "tree-node--path")).join("") +
+      head(seg === "/" ? "/ (root)" : seg, g.count, "tree-node--seg") + "</summary>" +
+      Array.from(g.paths.entries()).sort().map(([path, group]) =>
+        '<details class="tree-path" open><summary>' +
+        head(path, group.length, "tree-node--path") + "</summary>" +
+        '<div class="tree-leaves">' + group.map(leaf).join("") + "</div></details>").join("") +
       "</details>").join("") +
     "</details>").join("");
 }
@@ -1396,7 +1441,7 @@ function renderStructureTree() {
 function renderTrafficAlt(items) {
   const alt = $("#traffic-alt");
   const table = $(".traffic-table");
-  if (!alt || ui.trafficView === "sequence" || items.length === 0) {
+  if (!alt || !ui.trafficTimeline || ui.trafficMode !== "sequence" || items.length === 0) {
     if (alt) alt.hidden = true;
     if (table) table.hidden = false;
     return;
@@ -1405,32 +1450,6 @@ function renderTrafficAlt(items) {
   alt.hidden = false;
   const rowAttrs = (item) => ' tabindex="0" data-traffic-id="' + esc(item.id) + '"' +
     (sameId(item.id, ui.selectedTrafficId) ? ' class="alt-row is-selected"' : ' class="alt-row"');
-  if (ui.trafficView === "structure") {
-    const byHost = new Map();
-    for (const item of items) {
-      const host = item.host || hostOf(item.url) || "(no host)";
-      if (!byHost.has(host)) byHost.set(host, new Map());
-      const path = (item.path || pathOf(item.url) || "/").split("?")[0];
-      if (!byHost.get(host).has(path)) byHost.get(host).set(path, []);
-      byHost.get(host).get(path).push(item);
-    }
-    alt.innerHTML = Array.from(byHost.entries()).sort().map(([host, paths]) => {
-      const count = Array.from(paths.values()).reduce((n, a) => n + a.length, 0);
-      return '<details class="structure-host" open><summary><strong>' + esc(host) +
-        '</strong> <span class="muted">' + count + " request" + (count === 1 ? "" : "s") +
-        ", " + paths.size + " path" + (paths.size === 1 ? "" : "s") + "</span></summary>" +
-        Array.from(paths.entries()).sort().map(([path, group]) =>
-          '<div class="structure-path"><span class="row-path">' + esc(path) + "</span>" +
-          group.map((item) => "<div" + rowAttrs(item) + ">" +
-            (item.marked ? "★ " : "") + '<span class="method-badge method-' +
-            esc(String(item.method || "GET").toUpperCase()) + '">' +
-            esc(String(item.method || "GET").toUpperCase()) + "</span> " + statusBadge(item) +
-            ' <span class="muted">' + esc(formatDuration(item.duration_ms)) + "</span>" +
-            (item.note ? ' <span class="row-note">✎ ' + esc(item.note) + "</span>" : "") +
-            "</div>").join("") + "</div>").join("") + "</details>";
-    }).join("");
-    return;
-  }
   // Timeline
   const timed = items.map((item) => ({
     item,
@@ -1483,7 +1502,7 @@ function bodyBlock(body, emptyText) {
 function renderTrafficDetail() {
   const panel = $("#traffic-detail");
   const item = state.traffic.find((t) => sameId(t.id, ui.selectedTrafficId));
-  if (!item) { panel.hidden = true; ui.detailSignature = ""; return; }
+  if (!item) { panel.hidden = true; ui.detailSignature = ""; applyTrafficMode(); return; }
 
   // Avoid resetting the panel's scroll on every live push.
   const signature = JSON.stringify(item);
@@ -1502,8 +1521,13 @@ function renderTrafficDetail() {
   const stage = item.stage || (matchedRule ? ACTION_STAGES[(matchedRule.action || {}).type] : null);
   $("#detail-extra").innerHTML =
     (ui.detailExtraFor != null && sameId(ui.detailExtraFor, item.id)) ? ui.detailExtra : "";
+  const rawText = (body) => typeof body === "string" ? body
+    : (body == null ? "" : JSON.stringify(body, null, 2));
+  const copyBtn = (kind, label) =>
+    '<button type="button" class="btn btn--secondary btn--small copy-btn" data-copy-body="' +
+    kind + '">Copy ' + label + "</button>";
   $("#detail-content").innerHTML =
-    '<div class="detail-section"><h3>Summary</h3>' +
+    '<div class="detail-section insp-sec insp-overview"><h3>Summary</h3>' +
     '<p class="detail-badges">' +
     (stage && STAGE_BADGES[stage] ? STAGE_BADGES[stage] : "") +
     (item.action_taken ? ' <span class="action-chip">' +
@@ -1521,19 +1545,28 @@ function renderTrafficDetail() {
     (item.error ? "<dt>Error</dt><dd>" + esc(item.error) + "</dd>" : "") +
     "</dl></div>" +
     annotateHtml(item) +
-    '<div class="detail-section"><h3>Request headers</h3>' + headersTable(item.request_headers) + "</div>" +
-    '<div class="detail-section"><h3>Request body</h3>' + contentViewerHtml(item, "request") + "</div>" +
-    '<div class="detail-section"><h3>Response headers</h3>' + headersTable(item.response_headers) + "</div>" +
-    '<div class="detail-section"><h3>Response body</h3>' + contentViewerHtml(item, "response") + "</div>" +
-    schemaValidatorHtml(item) +
-    trafficDiffHtml(item);
+    '<div class="detail-section insp-sec insp-request"><h3>Request headers</h3>' + headersTable(item.request_headers) + "</div>" +
+    '<div class="detail-section insp-sec insp-request"><h3>Request body</h3>' + contentViewerHtml(item, "request") + "</div>" +
+    '<div class="detail-section insp-sec insp-response"><h3>Response headers</h3>' + headersTable(item.response_headers) + "</div>" +
+    '<div class="detail-section insp-sec insp-response"><h3>Response body</h3>' + contentViewerHtml(item, "response") + "</div>" +
+    '<div class="detail-section insp-sec insp-json"><h3>Request JSON</h3>' + copyBtn("request", "request body") +
+      bodyBlock(item.request_body, "No request body.") + "</div>" +
+    '<div class="detail-section insp-sec insp-json"><h3>Response JSON</h3>' + copyBtn("response", "response body") +
+      bodyBlock(item.response_body, "No response body (yet).") + "</div>" +
+    '<div class="detail-section insp-sec insp-raw"><h3>Raw request</h3>' + copyBtn("request", "request body") +
+      bodyBlock(rawText(item.request_body), "No request body.") + "</div>" +
+    '<div class="detail-section insp-sec insp-raw"><h3>Raw response</h3>' + copyBtn("response", "response body") +
+      bodyBlock(rawText(item.response_body), "No response body (yet).") + "</div>" +
+    '<div class="insp-sec insp-overview">' + schemaValidatorHtml(item) +
+    trafficDiffHtml(item) + "</div>";
+  applyTrafficMode();
 }
 
 
 /* ------------------ Detail: annotate, content viewers, schema ------------------ */
 
 function annotateHtml(item) {
-  return '<div class="detail-section annotate-box"><h3>Star &amp; note</h3>' +
+  return '<div class="detail-section annotate-box insp-sec insp-overview"><h3>Star &amp; note</h3>' +
     '<div class="stack-actions stack-actions--row">' +
     '<button type="button" class="btn btn--secondary btn--small" id="detail-mark" aria-pressed="' +
     (item.marked ? "true" : "false") + '">' + (item.marked ? "★ Starred" : "☆ Star this flow") + "</button></div>" +
@@ -5103,16 +5136,49 @@ function bindEvents() {
       scheduleFlowTest();
     }
   });
-  $$("[data-traffic-view]").forEach((btn) => btn.addEventListener("click", () => {
-    ui.trafficView = btn.dataset.trafficView;
-    $$("[data-traffic-view]").forEach((b) => {
-      const active = b === btn;
-      b.classList.toggle("is-active", active);
-      b.setAttribute("aria-pressed", String(active));
-    });
+  $$("[data-traffic-mode]").forEach((btn) =>
+    btn.addEventListener("click", () => setTrafficMode(btn.dataset.trafficMode)));
+  const timelineToggle = $("#timeline-toggle");
+  if (timelineToggle) timelineToggle.addEventListener("click", () => {
+    ui.trafficTimeline = !ui.trafficTimeline;
+    timelineToggle.setAttribute("aria-pressed", String(ui.trafficTimeline));
+    if (ui.trafficTimeline) ui.trafficMode = "sequence";
     delete renderSignatures.traffic;
     renderTraffic();
-  }));
+  });
+  $$("[data-inspector-tab]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      ui.inspectorTab = btn.dataset.inspectorTab;
+      applyTrafficMode();
+    }));
+  $("#traffic-detail").addEventListener("click", async (event) => {
+    const copy = event.target.closest("[data-copy-body]");
+    if (!copy) return;
+    const item = state.traffic.find((t) => sameId(t.id, ui.selectedTrafficId));
+    if (!item) return;
+    const body = copy.dataset.copyBody === "request" ? item.request_body : item.response_body;
+    const text = typeof body === "string" ? body : JSON.stringify(body, null, 2);
+    try { await navigator.clipboard.writeText(text || ""); toast("Copied."); }
+    catch (e) { toast("Copy failed: " + e.message, "error"); }
+  });
+  const splitter = $("#traffic-splitter");
+  if (splitter) splitter.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    const layout = $("#traffic-layout");
+    const rect = layout.getBoundingClientRect();
+    const move = (ev) => {
+      const pct = Math.min(75, Math.max(18, ((ev.clientX - rect.left) / rect.width) * 100));
+      ui.splitRatio[ui.trafficMode] = Math.round(pct);
+      layout.style.setProperty("--traffic-left", pct + "%");
+    };
+    const up = () => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", up);
+      try { localStorage.setItem("cdp-split-ratio", JSON.stringify(ui.splitRatio)); } catch (e) {}
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", up);
+  });
   $("#traffic-alt").addEventListener("click", (event) => {
     const row = event.target.closest("[data-traffic-id]");
     if (row) selectTraffic(row.dataset.trafficId);
@@ -5124,23 +5190,10 @@ function bindEvents() {
       selectTraffic(row.dataset.trafficId);
     }
   });
-  const structureToggle = $("#structure-toggle");
-  if (structureToggle) structureToggle.addEventListener("click", () => {
-    ui.structureOpen = !ui.structureOpen;
-    structureToggle.setAttribute("aria-pressed", String(ui.structureOpen));
-    delete renderSignatures.traffic;
-    renderTraffic();
-  });
   const structureTree = $("#structure-tree");
   if (structureTree) structureTree.addEventListener("click", (event) => {
-    const nodeBtn = event.target.closest("[data-tree-filter]");
-    if (!nodeBtn) return;
-    event.preventDefault();
-    const filter = $("#traffic-filter");
-    filter.value = filter.value.trim() === nodeBtn.dataset.treeFilter
-      ? "" : nodeBtn.dataset.treeFilter;
-    delete renderSignatures.traffic;
-    renderTraffic();
+    const leaf = event.target.closest("[data-traffic-id]");
+    if (leaf) selectTraffic(leaf.dataset.trafficId);
   });
   const structureClear = $("#structure-clear");
   if (structureClear) structureClear.addEventListener("click", () => {
@@ -5374,6 +5427,9 @@ function bindEvents() {
       event.preventDefault();
       showView("traffic");
       $("#traffic-filter").focus();
+    } else if ((event.key === "t" || event.key === "T") && !typing && ui.view === "traffic") {
+      event.preventDefault();
+      setTrafficMode(ui.trafficMode === "structure" ? "sequence" : "structure");
     } else if (event.key === "Escape") {
       if (!$("#compose-backdrop").hidden) closeCompose();
       else if (!$("#wizard-backdrop").hidden) closeWizard();
@@ -5390,6 +5446,12 @@ function init() {
   buildChips("#rule-status-classes", ["1xx", "2xx", "3xx", "4xx", "5xx"], "match-status-class");
   renderChaosGallery();
   loadWizardPrefs();
+  try {
+    const mode = localStorage.getItem("cdp-traffic-mode");
+    if (mode === "structure" || mode === "sequence") ui.trafficMode = mode;
+    const ratio = JSON.parse(localStorage.getItem("cdp-split-ratio") || "null");
+    if (ratio && ratio.structure && ratio.sequence) ui.splitRatio = ratio;
+  } catch (e) { /* storage unavailable */ }
   bindEvents();
   showView("home");
   renderAll();
@@ -5475,7 +5537,7 @@ document.addEventListener("DOMContentLoaded", init);
     document.addEventListener("keydown", (event) => {
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
       if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
-      const rows = Array.from(document.querySelectorAll("#view-traffic tbody tr"));
+      const rows = Array.from(document.querySelectorAll(ui.trafficMode === "structure" ? "#structure-tree .tree-leaf" : "#view-traffic tbody tr"));
       if (!rows.length) return;
       event.preventDefault();
       const current = rows.findIndex((r) => r.classList.contains("is-selected"));

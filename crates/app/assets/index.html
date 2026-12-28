@@ -196,6 +196,10 @@
       <section class="view" id="view-traffic" aria-labelledby="view-title">
         <div class="card toolbar-card">
           <div class="toolbar">
+            <div class="segmented mode-switch" role="group" aria-label="Traffic mode: structure tree or sequence stream">
+              <button type="button" data-traffic-mode="structure" aria-pressed="false" title="Structure: grouped by host and path (T)">Structure</button>
+              <button type="button" data-traffic-mode="sequence" class="is-active" aria-pressed="true" title="Sequence: chronological stream (T)">Sequence</button>
+            </div>
             <div class="search-box">
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="2"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
               <label class="visually-hidden" for="traffic-filter">Filter traffic by text</label>
@@ -222,7 +226,6 @@
               </select>
             </div>
             <div class="toolbar-spacer"></div>
-            <button type="button" class="btn btn--secondary" id="structure-toggle" aria-pressed="true" title="Show or hide the structure tree (grouped by host and path)">Structure</button>
             <button type="button" class="btn btn--primary" id="compose-open-btn">Compose request</button>
             <button type="button" class="btn btn--secondary" id="import-har-btn">Import HAR</button>
             <input type="file" id="import-har-file" accept=".har,application/json" class="visually-hidden" aria-label="Choose a HAR file to import">
@@ -237,11 +240,7 @@
             </div>
             <button type="button" class="btn btn--secondary btn--small" id="flow-help-btn" aria-expanded="false" aria-controls="flow-help">Filter help</button>
             <button type="button" class="btn btn--secondary btn--small" id="flow-save-btn">Save filter</button>
-            <div class="segmented" role="group" aria-label="Traffic view">
-              <button type="button" data-traffic-view="sequence" class="is-active" aria-pressed="true">Sequence</button>
-              <button type="button" data-traffic-view="structure" aria-pressed="false">Structure</button>
-              <button type="button" data-traffic-view="timeline" aria-pressed="false">Timeline</button>
-            </div>
+            <button type="button" class="btn btn--secondary btn--small" id="timeline-toggle" aria-pressed="false" title="Timeline bars instead of the sequence table">Timeline</button>
             <div class="field-inline field-inline--grow">
               <label for="focus-hosts">Focus hosts</label>
               <span class="inline-action"><input type="text" id="focus-hosts" placeholder="api.example.com, cdn.example.com" autocomplete="off" spellcheck="false">
@@ -265,12 +264,12 @@
           <p class="flow-error" id="flow-error" role="alert" hidden></p>
         </div>
 
-        <div class="traffic-layout" id="traffic-layout">
+        <div class="traffic-layout" id="traffic-layout" data-mode="sequence" data-inspector="overview">
           <aside class="card structure-pane" id="structure-pane" aria-label="Structure: traffic grouped by host and path">
             <div class="structure-head"><span>Structure</span><button type="button" class="btn btn--secondary btn--small" id="structure-clear" title="Clear the structure filter">All hosts</button></div>
             <div class="structure-tree" id="structure-tree"></div>
           </aside>
-          <div class="card table-card">
+          <div class="card table-card" id="sequence-pane">
             <div class="table-wrap">
               <table class="traffic-table">
                 <thead>
@@ -298,6 +297,7 @@
             </div>
           </div>
 
+          <div class="traffic-splitter" id="traffic-splitter" role="separator" aria-orientation="vertical" aria-label="Resize inspector" title="Drag to resize" hidden></div>
           <aside class="card detail-card" id="traffic-detail" aria-label="Request details" hidden>
             <div class="detail-head">
               <div>
@@ -305,6 +305,13 @@
                 <p class="detail-url" id="detail-url"></p>
               </div>
               <button type="button" class="icon-btn" id="detail-close" aria-label="Close request details">×</button>
+            </div>
+            <div class="inspector-tabs" role="tablist" aria-label="Inspector">
+              <button type="button" role="tab" data-inspector-tab="overview" class="is-active" aria-selected="true">Overview</button>
+              <button type="button" role="tab" data-inspector-tab="request" aria-selected="false">Request</button>
+              <button type="button" role="tab" data-inspector-tab="response" aria-selected="false">Response</button>
+              <button type="button" role="tab" data-inspector-tab="json" aria-selected="false">JSON</button>
+              <button type="button" role="tab" data-inspector-tab="raw" aria-selected="false">Raw</button>
             </div>
             <div class="detail-actions">
               <button type="button" class="btn btn--primary btn--small" id="detail-create-rule">Create rule from this response</button>
@@ -1033,6 +1040,8 @@
             <h3 class="mt">Keyboard shortcuts</h3>
             <dl class="kv">
               <dt><kbd>/</kbd></dt><dd>Jump to the traffic filter</dd>
+              <dt><kbd>T</kbd></dt><dd>Switch Traffic between Structure and Sequence</dd>
+              <dt><kbd>↑</kbd><kbd>↓</kbd></dt><dd>Move through requests</dd>
               <dt><kbd>Esc</kbd></dt><dd>Close dialogs and panels</dd>
               <dt><kbd>Tab</kbd></dt><dd>Move through controls</dd>
             </dl>

@@ -99,14 +99,17 @@ fn enterprise_charles_jira_design() {
     for id in [
         "structure-pane",
         "structure-tree",
-        "structure-toggle",
+        "sequence-pane",
+        "traffic-splitter",
         "status-bar",
         "sb-counts",
     ] {
         assert!(HTML.contains(id), "missing #{id}");
     }
     assert!(JS.contains("renderStructureTree"));
-    assert!(JS.contains("data-tree-filter"));
+    assert!(JS.contains("data-traffic-mode"));
+    assert!(JS.contains("setTrafficMode"));
+    assert!(HTML.contains("data-inspector-tab"));
     // Jira/Atlassian: flat, 3px radius, #0052CC primary, lozenges.
     assert!(CSS.contains("--accent:#0052CC"));
     assert!(CSS.contains("--radius:3px"));
@@ -122,4 +125,19 @@ fn enterprise_charles_jira_design() {
         "v0.6 layer must stay flat"
     );
     assert!(!v06.contains("backdrop-filter:blur"), "no glass blur");
+}
+
+#[test]
+fn charles_exclusive_mode_switch() {
+    // v0.6.1: Structure and Sequence are exclusive, inspector gets the room.
+    assert!(HTML.contains("mode-switch"));
+    assert!(HTML.contains("data-traffic-mode=\"structure\""));
+    assert!(HTML.contains("data-traffic-mode=\"sequence\""));
+    assert!(!HTML.contains("structure-toggle"), "old pane toggle gone");
+    assert!(JS.contains("applyTrafficMode"));
+    assert!(JS.contains("cdp-traffic-mode"));
+    assert!(JS.contains("cdp-split-ratio"));
+    assert!(CSS.contains("--traffic-left"));
+    assert!(CSS.contains(".inspector-tabs"));
+    assert!(CSS.contains(".tree-leaf"));
 }

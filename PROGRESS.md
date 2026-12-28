@@ -1,5 +1,11 @@
 # CDPInterceptor — build progress
 
+## v0.6.1 — Charles Structure | Sequence switch (2026-12-28)
+- Exclusive modes like Charles: Structure tree OR Sequence stream, never both; inspector takes the remaining room.
+- Structure: host -> segment -> path -> request leaves with counts; selecting a leaf fills inspector.
+- Resizable split (drag, persisted per mode), inspector tabs Overview/Request/Response/JSON/Raw with copy buttons, T key toggles mode, arrows navigate both modes, Timeline remains a sequence sub-view.
+
+
 Started 2026-12-26. Local build only; nothing is pushed anywhere. Kilany will restore
 `Mohamed-Kilany/CDPInterceptor` access once the Linux build is verified.
 
