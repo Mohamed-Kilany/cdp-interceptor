@@ -2,6 +2,7 @@
 //!
 //! One self-contained executable. Serves the GUI on 127.0.0.1 with a per-run
 //! token; no account, no cloud, no telemetry.
+#![recursion_limit = "256"]
 
 use axum::{
     extract::{
@@ -495,7 +496,17 @@ fn authorized(state: &AppState, headers: &HeaderMap, query: &HashMap<String, Str
 }
 
 fn unauthorized() -> Response {
-    (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "message": "Missing or wrong token. Open the GUI from the link printed when CDPInterceptor started."}))).into_response()
+    error_response(StatusCode::UNAUTHORIZED, "unauthorized", "Missing or wrong token. Read the token from session.json in the working directory, or open the GUI from the link printed when CDPInterceptor started.")
+}
+
+/// Structured API error: stable machine-readable `error` code plus a
+/// human `message`. Agents should branch on `error`/status, not prose.
+fn error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({"ok": false, "error": code, "message": message.into()})),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -986,11 +997,7 @@ async fn api_connect(
 // ------------------------------------------------- v0.4 devices/packages
 
 fn bad_request(message: String) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"ok": false, "message": message})),
-    )
-        .into_response()
+    error_response(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
 async fn api_devices_list(
@@ -1329,8 +1336,15 @@ async fn api_scenario_toggle(
     }
     {
         let mut set = state.engine.rules.write().expect("rules lock");
-        if let Some(s) = set.scenarios.iter_mut().find(|s| s.id == req.id) {
-            s.enabled = req.enabled;
+        match set.scenarios.iter_mut().find(|s| s.id == req.id) {
+            Some(s) => s.enabled = req.enabled,
+            None => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "scenario_not_found",
+                    format!("No scenario with id '{}'.", req.id),
+                )
+            }
         }
         save_rules(&set);
     }
@@ -1368,8 +1382,18 @@ async fn api_paused_resolve(
     if !authorized(&state, &headers, &query) {
         return unauthorized();
     }
-    let ok = state.engine.resolve_paused(&req.id, req.resolution);
-    Json(json!({"ok": ok})).into_response()
+    if state.engine.resolve_paused(&req.id, req.resolution) {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        error_response(
+            StatusCode::NOT_FOUND,
+            "paused_not_found",
+            format!(
+                "No paused request with id '{}' (already resolved or timed out).",
+                req.id
+            ),
+        )
+    }
 }
 
 async fn api_traffic_clear(
@@ -2447,6 +2471,330 @@ async fn api_viewers(
     .into_response()
 }
 
+// ------------------------------------------------- v0.6.5 agent API
+//
+// Additive, agent-facing surface on top of the GUI API: health,
+// OpenAPI discovery, paginated/filtered traffic, single-rule upsert.
+// Everything stays loopback + token (health excepted: it reveals only
+// version/connection status, so agents can probe liveness).
+
+async fn api_health(State(state): State<Arc<AppState>>) -> Response {
+    let connection = state.connection.lock().await;
+    let (status, platform, label) = match connection.as_ref() {
+        Some(c) if c.handle.is_closed() => (
+            "disconnected",
+            Some(c.platform.clone()),
+            Some(c.label.clone()),
+        ),
+        Some(c) => ("connected", Some(c.platform.clone()), Some(c.label.clone())),
+        None => ("disconnected", None, None),
+    };
+    Json(json!({
+        "ok": true,
+        "service": "cdp-interceptor",
+        "version": env!("CARGO_PKG_VERSION"),
+        "api_version": 1,
+        "connection": {"status": status, "platform": platform, "label": label},
+        "traffic_count": state.engine.traffic.lock().expect("traffic lock").len(),
+        "paused_count": state.engine.paused_list().len(),
+        "simulator_enabled": state.simulator_enabled,
+        "docs": "/api/openapi.json",
+    }))
+    .into_response()
+}
+
+fn openapi_json() -> Value {
+    let ok = json!({"description": "OK", "content": {"application/json": {"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}}});
+    let err = json!({"description": "Structured error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}});
+    let path = |summary: &str, body: Option<Value>| {
+        let mut op = json!({"summary": summary, "responses": {"200": ok.clone(), "400": err.clone(), "401": err.clone(), "404": err.clone()}});
+        if let Some(schema) = body {
+            op["requestBody"] =
+                json!({"required": true, "content": {"application/json": {"schema": schema}}});
+        }
+        op
+    };
+    let obj = json!({"type": "object"});
+    json!({
+        "openapi": "3.1.0",
+        "info": {"title": "CDPInterceptor local API", "version": env!("CARGO_PKG_VERSION"),
+            "description": "Loopback-only. Auth: X-Token header (or ?token= for WebSocket/downloads). Token discovery: session.json in the working directory (~/.cdp-interceptor), the GUI link printed at startup, or CDP_INTERCEPTOR_TOKEN env. Errors: {ok:false,error:<code>,message:<text>}. Full guide: docs/agent-api.md."},
+        "servers": [{"url": "http://127.0.0.1:60000"}],
+        "components": {"securitySchemes": {"token": {"type": "apiKey", "in": "header", "name": "X-Token"}},
+            "schemas": {"Error": {"type": "object", "properties": {"ok": {"type": "boolean"}, "error": {"type": "string"}, "message": {"type": "string"}}}}},
+        "security": [{"token": []}],
+        "paths": {
+            "/api/health": {"get": path("Liveness + version + connection status (no auth)", None)},
+            "/api/openapi.json": {"get": path("This document", None)},
+            "/api/state": {"get": path("Full snapshot: connection, capabilities, interception diagnostics, traffic (all, with bodies), rules, scenarios, breakpoints, paused, devices, progress. Large; prefer /api/traffic for polling.", None)},
+            "/api/traffic": {"get": path("Paginated/filtered traffic. Query: since_id, limit (default 100, max 1000), host, method, status, q (url substring), include_bodies=true.", None)},
+            "/api/traffic/{id}": {"get": path("One traffic entry by numeric id, with bodies.", None)},
+            "/api/events": {"get": path("WebSocket: pushes {type:state,state:<full snapshot>} on every change. Auth via ?token=.", None)},
+            "/api/connect": {"post": path("Connect: {platform: webos|tizen|chromium|local-browser|simulator, host, passphrase, app_id, device_id, package:{file_name,data_base64}, save_device, force_reinstall, device_name, tizen_profile, cdp_url}. Blocks until connected or failed; progress stages in /api/state.", Some(obj.clone()))},
+            "/api/disconnect": {"post": path("Disconnect current session.", Some(obj.clone()))},
+            "/api/devices": {"get": path("Saved devices (passphrases redacted).", None), "post": path("Upsert saved device.", Some(obj.clone()))},
+            "/api/devices/delete": {"post": path("Delete saved device {id}.", Some(obj.clone()))},
+            "/api/package/inspect": {"post": path("Inspect .ipk/.wgt {file_name,data_base64} -> app_id/title/version/platform.", Some(obj.clone()))},
+            "/api/apps/list": {"post": path("List installed apps {platform,host,...}.", Some(obj.clone()))},
+            "/api/tizen/profiles": {"get": path("List imported Tizen signing profiles (no secrets).", None)},
+            "/api/tizen/profiles/import": {"post": path("Import author+distributor .p12 profile (base64 + passwords; human step).", Some(obj.clone()))},
+            "/api/tizen/profiles/delete": {"post": path("Delete signing profile {name}.", Some(obj.clone()))},
+            "/api/rules": {"get": path("List rules + scenarios + rule_stats.", None), "post": path("Replace ALL rules {rules:[...]} (GUI semantics; prefer upsert).", Some(obj.clone()))},
+            "/api/rules/upsert": {"post": path("Create/update ONE rule {rule:{...}}; validates; returns rule + inactive_reason if scenario off.", Some(obj.clone()))},
+            "/api/rules/delete": {"post": path("Delete one rule {id}.", Some(obj.clone()))},
+            "/api/rules/test": {"post": path("Explain draft rule vs captured request.", Some(obj.clone()))},
+            "/api/rules/reset-counters": {"post": path("Reset hit/seen/intercepted counters.", Some(obj.clone()))},
+            "/api/scenarios/toggle": {"post": path("Toggle scenario {id,enabled}; 404 if unknown.", Some(obj.clone()))},
+            "/api/breakpoints": {"get": path("Current breakpoint settings.", None), "post": path("Set breakpoints {pause_request,pause_response,...}.", Some(obj.clone()))},
+            "/api/paused/resolve": {"post": path("Resolve paused request {id, kind: continue|fail|fulfill, ...}; 404 if gone.", Some(obj.clone()))},
+            "/api/traffic/clear": {"post": path("Clear captured traffic.", Some(obj.clone()))},
+            "/api/traffic/annotate": {"post": path("Mark/note a traffic entry.", Some(obj.clone()))},
+            "/api/export/har": {"get": path("Export traffic as HAR 1.2.", None)},
+            "/api/import/har": {"post": path("Import HAR as traffic.", Some(obj.clone()))},
+            "/api/export/rules": {"get": path("Export rules+scenarios JSON (schema: docs/rules.schema.json).", None)},
+            "/api/import/rules": {"post": path("Import rules+scenarios JSON (scripts forced off).", Some(obj.clone()))},
+            "/api/session/export": {"get": path("Export session (traffic+rules).", None)},
+            "/api/session/import": {"post": path("Import session.", Some(obj.clone()))},
+            "/api/replay": {"post": path("Replay a captured request.", Some(obj.clone()))},
+            "/api/compose": {"post": path("Compose/send a request.", Some(obj.clone()))},
+            "/api/filter/test": {"post": path("Test flow-filter expression against traffic.", Some(obj.clone()))},
+            "/api/regex/test": {"post": path("Test regex.", Some(obj.clone()))},
+            "/api/validate-schema": {"post": path("Validate JSON against schema.", Some(obj.clone()))},
+            "/api/viewers": {"post": path("Form/multipart/cookie/GraphQL/hex views of a traffic entry.", Some(obj.clone()))},
+            "/api/export/snippets": {"post": path("Export request as code snippets.", Some(obj.clone()))},
+            "/api/tools": {"post": path("Set tool settings (throttling etc.).", Some(obj.clone()))},
+            "/api/servlet": {"post": path("Start/stop mock API servlet.", Some(obj.clone()))},
+            "/api/browsers": {"get": path("Detected local browsers.", None)},
+            "/api/targets": {"get": path("CDP targets of connected browser.", None)},
+            "/api/browser/command": {"post": path("Browser control command.", Some(obj.clone()))},
+            "/api/simulator/run": {"post": path("Re-run simulator traffic (debug builds only).", Some(obj.clone()))}
+        }
+    })
+}
+
+async fn api_openapi(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    Json(openapi_json()).into_response()
+}
+
+fn traffic_summary(e: &TrafficEntry, include_bodies: bool) -> Value {
+    let mut v = json!({
+        "id": e.id, "started_at": e.started_at, "method": e.method, "url": e.url,
+        "host": e.host, "path": e.path, "status": e.status,
+        "resource_type": e.resource_type, "duration_ms": e.duration_ms,
+        "matched_rule": e.matched_rule, "action_taken": e.action_taken,
+        "stage_badges": e.stage_badges, "error": e.error,
+        "marked": e.marked, "note": e.note, "websocket": e.websocket,
+        "request_headers": e.request_headers, "response_headers": e.response_headers,
+        "has_request_body": e.request_body.is_some(),
+        "has_response_body": e.response_body.is_some(),
+    });
+    if include_bodies {
+        v["request_body"] = json!(e.request_body);
+        v["response_body"] = json!(e.response_body);
+        v["original_response_body"] = json!(e.original_response_body);
+    }
+    v
+}
+
+async fn api_traffic_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let since_id: u64 = query
+        .get("since_id")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let limit: usize = query
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100)
+        .clamp(1, 1000);
+    let include_bodies = query
+        .get("include_bodies")
+        .is_some_and(|v| v == "true" || v == "1");
+    let host = query.get("host").map(|v| v.to_lowercase());
+    let method = query.get("method").map(|v| v.to_uppercase());
+    let status: Option<u16> = query.get("status").and_then(|v| v.parse().ok());
+    let q = query.get("q").map(|v| v.to_lowercase());
+    let traffic = state.engine.traffic.lock().expect("traffic lock").clone();
+    let total = traffic.len();
+    let filtered: Vec<&TrafficEntry> = traffic
+        .iter()
+        .filter(|e| {
+            e.id > since_id
+                && host
+                    .as_ref()
+                    .is_none_or(|h| e.host.to_lowercase().contains(h))
+                && method.as_ref().is_none_or(|m| &e.method == m)
+                && status.is_none_or(|s| e.status == Some(s))
+                && q.as_ref()
+                    .is_none_or(|needle| e.url.to_lowercase().contains(needle))
+        })
+        .collect();
+    let page: Vec<Value> = filtered
+        .iter()
+        .take(limit)
+        .map(|e| traffic_summary(e, include_bodies))
+        .collect();
+    let next_since_id = page
+        .last()
+        .and_then(|v| v["id"].as_u64())
+        .unwrap_or(since_id);
+    Json(json!({
+        "ok": true, "total": total, "matched": filtered.len(),
+        "returned": page.len(), "next_since_id": next_since_id,
+        "traffic": page,
+    }))
+    .into_response()
+}
+
+async fn api_traffic_one(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let traffic = state.engine.traffic.lock().expect("traffic lock").clone();
+    match traffic.iter().find(|e| e.id == id) {
+        Some(e) => Json(json!({"ok": true, "entry": traffic_summary(e, true)})).into_response(),
+        None => error_response(
+            StatusCode::NOT_FOUND,
+            "traffic_not_found",
+            format!("No traffic entry with id {id}."),
+        ),
+    }
+}
+
+async fn api_rules_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let set = state.engine.rules.read().expect("rules lock").clone();
+    Json(
+        json!({"ok": true, "rules": set.rules, "scenarios": set.scenarios,
+        "rule_stats": state.engine.rule_stats(),
+        "interception": state.engine.diagnostics()}),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RuleUpsertRequest {
+    rule: Rule,
+}
+
+async fn api_rules_upsert(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(mut req): Json<RuleUpsertRequest>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    if req.rule.id.trim().is_empty() {
+        req.rule.id = format!("rule-{}", now_unix());
+    }
+    // Scripts never auto-run from an API upsert; human re-enables in GUI.
+    let script_was_enabled = req.rule.script_enabled;
+    if script_was_enabled {
+        req.rule.script_enabled = false;
+    }
+    let inactive_reason = {
+        let mut set = state.engine.rules.write().expect("rules lock");
+        let probe = RuleSet {
+            version: set.version,
+            rules: vec![req.rule.clone()],
+            scenarios: set.scenarios.clone(),
+        };
+        let problems = probe.validate();
+        if !problems.is_empty() {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_rule", problems.join("\n"));
+        }
+        let inactive = req.rule.scenario_id.as_ref().and_then(|sid| {
+            set.scenarios
+                .iter()
+                .find(|s| &s.id == sid && !s.enabled)
+                .map(|s| format!("scenario '{}' is OFF, rule inactive until enabled", s.name))
+        });
+        match set.rules.iter_mut().find(|r| r.id == req.rule.id) {
+            Some(existing) => *existing = req.rule.clone(),
+            None => set.rules.push(req.rule.clone()),
+        }
+        save_rules(&set);
+        inactive
+    };
+    refresh(&state).await;
+    Json(
+        json!({"ok": true, "rule": req.rule, "inactive_reason": inactive_reason,
+        "script_disabled": script_was_enabled}),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RuleDeleteRequest {
+    id: String,
+}
+
+async fn api_rules_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<RuleDeleteRequest>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    {
+        let mut set = state.engine.rules.write().expect("rules lock");
+        let before = set.rules.len();
+        set.rules.retain(|r| r.id != req.id);
+        if set.rules.len() == before {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "rule_not_found",
+                format!("No rule with id '{}'.", req.id),
+            );
+        }
+        save_rules(&set);
+    }
+    refresh(&state).await;
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn api_breakpoints_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    Json(json!({"ok": true,
+        "breakpoints": *state.engine.breakpoints.read().expect("bp lock"),
+        "paused": state.engine.paused_list()}))
+    .into_response()
+}
+
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route(
@@ -2471,7 +2819,11 @@ fn router(state: Arc<AppState>) -> Router {
                 )
             }),
         )
+        .route("/api/health", get(api_health))
+        .route("/api/openapi.json", get(api_openapi))
         .route("/api/state", get(api_state))
+        .route("/api/traffic", get(api_traffic_list))
+        .route("/api/traffic/{id}", get(api_traffic_one))
         .route("/api/connect", post(api_connect))
         .route(
             "/api/devices",
@@ -2490,9 +2842,14 @@ fn router(state: Arc<AppState>) -> Router {
             post(api_tizen_profiles_delete),
         )
         .route("/api/disconnect", post(api_disconnect))
-        .route("/api/rules", post(api_rules))
+        .route("/api/rules", get(api_rules_list).post(api_rules))
+        .route("/api/rules/upsert", post(api_rules_upsert))
+        .route("/api/rules/delete", post(api_rules_delete))
         .route("/api/scenarios/toggle", post(api_scenario_toggle))
-        .route("/api/breakpoints", post(api_breakpoints))
+        .route(
+            "/api/breakpoints",
+            get(api_breakpoints_get).post(api_breakpoints),
+        )
         .route("/api/paused/resolve", post(api_paused_resolve))
         .route("/api/traffic/clear", post(api_traffic_clear))
         .route("/api/simulator/run", post(api_simulator_run))
@@ -2541,7 +2898,10 @@ async fn serve(port: u16, no_open: bool, simulator: bool, preconnect: Option<Con
         connection: Mutex::new(None),
         simulator: Mutex::new(None),
         servlet: Mutex::new(None),
-        token: make_token(),
+        token: std::env::var("CDP_INTERCEPTOR_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(make_token),
         status_message: std::sync::Mutex::new(None),
         simulator_enabled: simulator,
         progress: std::sync::Mutex::new(ProgressState {
@@ -2566,6 +2926,19 @@ async fn serve(port: u16, no_open: bool, simulator: bool, preconnect: Option<Con
         .expect("bind GUI port");
     let actual_port = listener.local_addr().expect("local addr").port();
     let url = format!("http://127.0.0.1:{actual_port}/?token={}", state.token);
+    // Agent discovery: session.json in the working directory (same
+    // trust boundary as devices.json/rules.json; loopback only).
+    {
+        let dir = store::working_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let session = json!({
+            "service": "cdp-interceptor", "version": env!("CARGO_PKG_VERSION"),
+            "port": actual_port, "url": format!("http://127.0.0.1:{actual_port}/"),
+            "token": state.token, "pid": std::process::id(),
+            "started_unix": now_unix(), "health": "/api/health", "openapi": "/api/openapi.json",
+        });
+        let _ = std::fs::write(dir.join("session.json"), session.to_string());
+    }
     println!("CDPInterceptor is running.");
     println!("Open the GUI: {url}");
     println!("Press Ctrl+C to stop. The GUI only listens on this computer (127.0.0.1).");
@@ -2832,6 +3205,27 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod agent_api_tests {
+    use super::*;
+
+    #[test]
+    fn openapi_covers_agent_surface() {
+        let doc = openapi_json();
+        assert_eq!(doc["openapi"], "3.1.0");
+        for p in [
+            "/api/health",
+            "/api/traffic",
+            "/api/rules/upsert",
+            "/api/connect",
+            "/api/paused/resolve",
+            "/api/export/har",
+        ] {
+            assert!(doc["paths"].get(p).is_some(), "missing {p}");
         }
     }
 }

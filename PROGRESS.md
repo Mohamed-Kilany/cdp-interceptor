@@ -557,3 +557,7 @@ await_call_response, unit-tested). Simulator gained typed calls and
 drop_connection. Tests: e2e_v064 (closed reported + paused released;
 binary/file skipped, JSON kept, exactly 1 getResponseBody) + 3 core unit
 tests. 118/118 workspace tests, clippy -D warnings clean, fmt clean.
+
+## v0.6.5 — agent API audit + quick wins (2026-12-28)
+
+Kilany asked whether the API is enough for an AI agent. Audit: ~38 endpoints covered the full workflow but were GUI-shaped (monolithic /api/state, token only in stdout, no OpenAPI/health, silent no-ops). Added: GET /api/health (no auth, version/status only), GET /api/openapi.json, GET /api/traffic (since_id/limit/host/method/status/q, bodies opt-in) + /api/traffic/{id}, GET /api/rules + POST /api/rules/upsert|delete, GET /api/breakpoints, structured errors {ok,error,message} with 404s for unknown scenario/paused/rule/traffic, session.json discovery file in working dir, CDP_INTERCEPTOR_TOKEN env pin, docs/agent-api.md.
