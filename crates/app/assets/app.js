@@ -403,9 +403,17 @@ function renderConnection() {
     pillText.textContent = "Connecting…";
   } else if (status === "error") {
     pillText.textContent = "Connection problem";
+  } else if (conn.closed) {
+    pillText.textContent = "Connection closed — reconnect";
   } else {
     pillText.textContent = "Not connected";
   }
+  // v0.6.4: announce a session that died under us exactly once, so a
+  // silently stopped capture is never mistaken for a quiet app.
+  if (ui.lastConnStatus === "connected" && status !== "connected" && conn.closed) {
+    toast(conn.message || "CDP connection closed — capture stopped. Reconnect to resume.", "error");
+  }
+  ui.lastConnStatus = status;
   pill.title = conn.message || "";
 
   $("#connect-btn").hidden = status === "connected" || status === "connecting";
@@ -4016,7 +4024,8 @@ function renderSettings() {
 
   $("#connection-details").innerHTML =
     "<dt>Status</dt><dd>" + esc(ui.demoMode ? "Demo mode (no service)" :
-      ({ connected: "Connected", connecting: "Connecting…", error: "Connection problem" }[conn.status] || "Not connected")) + "</dd>" +
+      ({ connected: "Connected", connecting: "Connecting…", error: "Connection problem" }[conn.status] ||
+        (conn.closed ? "Connection closed — reconnect" : "Not connected"))) + "</dd>" +
     "<dt>Device</dt><dd>" + esc(conn.label || PLATFORM_LABELS[conn.platform] || conn.platform || "—") + "</dd>" +
     (conn.message ? "<dt>Message</dt><dd>" + esc(conn.message) + "</dd>" : "");
 

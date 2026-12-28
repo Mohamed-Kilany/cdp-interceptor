@@ -263,9 +263,24 @@ impl AppState {
         let traffic = self.engine.traffic.lock().expect("traffic lock").clone();
         let interception = self.engine.diagnostics();
         json!({
+            // v0.6.4: a handle whose CDP socket died is disconnected, not
+            // connected — the Samsung bench showed "connected / live"
+            // while capture had silently stopped. `closed` lets the GUI
+            // say "connection closed — reconnect" instead of a plain
+            // never-connected state.
             "connection": match connection {
+                Some(c) if c.handle.is_closed() => json!({
+                    "status": "disconnected",
+                    "closed": true,
+                    "platform": c.platform,
+                    "label": c.label,
+                    "target_label": self.engine.target_label.read().expect("label lock").clone(),
+                    "message": interception.connection_note.clone()
+                        .or_else(|| self.status_message.lock().expect("msg lock").clone()),
+                }),
                 Some(c) => json!({
                     "status": "connected",
+                    "closed": false,
                     "platform": c.platform,
                     "label": c.label,
                     "target_label": self.engine.target_label.read().expect("label lock").clone(),
@@ -273,6 +288,7 @@ impl AppState {
                 }),
                 None => json!({
                     "status": "disconnected",
+                    "closed": false,
                     "platform": null,
                     "label": null,
                     "message": self.status_message.lock().expect("msg lock").clone(),

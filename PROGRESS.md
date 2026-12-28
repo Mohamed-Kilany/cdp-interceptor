@@ -523,3 +523,37 @@ clippy `-D warnings` clean, fmt clean. Real-TV retest pending Kilany.
 ## 2026-12-28 v0.6.3 Samsung SDB single-client
 
 Kilany proved sdb connected (QA55Q60DAUXZN); direct handshake EOF was sdbd single-client behaviour while Samsung sdb server holds session. All CNXN banner variants EOF byte-wise. Fallback: ride local sdb server smart-socket transport 127.0.0.1:26099 for shell/capability/sync/tcp-forward when direct handshake closes; native direct remains primary. Banner trailing NUL removed to match impresario. 113/113 tests.
+
+## 2026-12-28 v0.6.4 session-death reporting + body-fetch limits
+
+Samsung QA55Q60DAUXZN (Tizen 8, Chrome 108) bench: first session captured
+37 start assets, then the CDP socket died (Fetch.disable + legacy
+setRequestInterception both "Trying to work with closed connection", mode
+none, paused 0) yet GUI/API still said connected/live while APIs had
+stopped; reconnect captured 142 incl. APIs. Durations inflated to ~15s,
+state JSON 4.3 MB.
+
+Root causes: (1) reader-task exit only failed pending calls — nothing
+flagged the session closed, so state_json kept reporting "connected";
+(2) observe_finished fetched Network.getResponseBody for every finished
+request (images/fonts/media/file:// assets included), unbounded, and
+stamped duration after the fetch, so socket saturation inflated durations
+to the call timeout and binary bodies bloated state.
+
+Fixes: shared closed flag set by the reader (close frame / socket error /
+stream end, with reason) and by send failure; SessionHandle::is_closed();
+diagnostics connection_closed + connection_note + last_refresh_error,
+mode none, patterns cleared; state_json reports disconnected with
+closed=true and the note; GUI pill "Connection closed — reconnect" plus
+one toast on the connected->closed transition; refresh on a dead socket
+no longer attempts Fetch-then-legacy; pending calls fail fast; manually
+paused requests released exactly once on close (atomic map drain).
+Body fetch: skip Image/Font/Media/WebSocket, non-http(s) (file:// etc.)
+and binary content types, keep text/JSON; semaphore cap 4 with 5s queue
+skip; duration stamped at loadingFinished before any fetch; base64
+non-UTF-8 bodies dropped instead of lossy-stored. CdpClient::call keeps
+the 15s hard timeout with a clear message and pending cleanup (extracted
+await_call_response, unit-tested). Simulator gained typed calls and
+drop_connection. Tests: e2e_v064 (closed reported + paused released;
+binary/file skipped, JSON kept, exactly 1 getResponseBody) + 3 core unit
+tests. 118/118 workspace tests, clippy -D warnings clean, fmt clean.

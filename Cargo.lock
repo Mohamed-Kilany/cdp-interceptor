@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "cdp-interceptor-app"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "cdp-interceptor-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "cdp-interceptor-device"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "cdp-interceptor-simulator"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64 0.22.1",
  "futures-util",

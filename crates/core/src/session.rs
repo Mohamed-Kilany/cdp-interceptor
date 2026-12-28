@@ -132,6 +132,14 @@ pub struct InterceptionDiagnostics {
     pub verified: bool,
     pub active_patterns: Vec<String>,
     pub last_refresh_error: Option<String>,
+    /// v0.6.4: the CDP WebSocket died under us (TV slept / app restarted /
+    /// socket dropped). The app must report disconnected, not "connected",
+    /// and the user must reconnect — nothing is being captured any more.
+    #[serde(default)]
+    pub connection_closed: bool,
+    /// Plain-language note for the GUI banner when `connection_closed`.
+    #[serde(default)]
+    pub connection_note: Option<String>,
     pub fetch_events: u64,
     pub legacy_events: u64,
     /// Network-observed requests that matched an enabled rule / active
@@ -153,6 +161,8 @@ impl Default for InterceptionDiagnostics {
             verified: false,
             active_patterns: Vec::new(),
             last_refresh_error: None,
+            connection_closed: false,
+            connection_note: None,
             fetch_events: 0,
             legacy_events: 0,
             matching_observed: 0,
@@ -276,6 +286,38 @@ impl Engine {
             },
             None => false,
         }
+    }
+
+    /// Resolve every manually paused request with "continue" (disconnect /
+    /// connection death). Exactly-once: entries are removed from the map
+    /// atomically, so a racing GUI resolve or watchdog for the same id
+    /// finds nothing and cannot double-resolve. Returns how many fired.
+    pub fn resolve_all_paused_continue(&self) -> usize {
+        let handles: Vec<PausedHandle> = self
+            .paused
+            .lock()
+            .expect("paused lock")
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        let mut fired = 0;
+        for mut handle in handles {
+            if let Some(tx) = handle.resolve_tx.take() {
+                if tx
+                    .send(Resolution {
+                        action: "continue".into(),
+                        ..Default::default()
+                    })
+                    .is_ok()
+                {
+                    fired += 1;
+                }
+            }
+        }
+        if fired > 0 {
+            self.notify();
+        }
+        fired
     }
 
     pub fn clear_traffic(&self) {
@@ -504,6 +546,11 @@ struct ObservedEntry {
 type ObservedTraffic = Arc<Mutex<HashMap<String, ObservedEntry>>>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+/// Hard cap on any single CDP call. A TV that stops answering (socket
+/// half-open, app frozen) must never hang a pending call — and every
+/// task queued behind it — forever.
+const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+
 struct CdpClient {
     sink: tokio::sync::Mutex<
         futures_util::stream::SplitSink<
@@ -515,28 +562,77 @@ struct CdpClient {
     >,
     pending: Pending,
     next_id: AtomicU64,
+    /// Set by the reader task when the socket ends, and by `disconnect`.
+    /// Calls fail fast instead of writing into a dead socket and waiting
+    /// out the timeout (the Samsung bench: Fetch.disable + legacy both
+    /// reported "Trying to work with closed connection" while the GUI
+    /// still said connected).
+    closed: Arc<AtomicBool>,
+    call_timeout: Duration,
+}
+
+/// Await one CDP response with a hard timeout; on expiry the pending
+/// entry is removed so a late reply cannot leak or resolve a reused id.
+async fn await_call_response(
+    method: &str,
+    timeout: Duration,
+    rx: oneshot::Receiver<Result<Value, String>>,
+    pending: &Pending,
+    id: u64,
+) -> Result<Value, String> {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(
+            "CDP connection closed while waiting for a response — reconnect to resume capture"
+                .into(),
+        ),
+        Err(_) => {
+            pending.lock().expect("pending lock").remove(&id);
+            Err(format!(
+                "timed out after {}s waiting for CDP {method} response — the TV stopped answering; reconnect to resume capture",
+                timeout.as_secs()
+            ))
+        }
+    }
 }
 
 impl CdpClient {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Mark closed and fail every pending call immediately.
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let mut map = self.pending.lock().expect("pending lock");
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(
+                "CDP connection closed — reconnect to resume capture".into()
+            ));
+        }
+    }
+
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        if self.is_closed() {
+            return Err(format!(
+                "CDP connection is closed; {method} was not sent — reconnect to resume capture"
+            ));
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().expect("pending lock").insert(id, tx);
         let msg = json!({"id": id, "method": method, "params": params}).to_string();
         {
             let mut sink = self.sink.lock().await;
-            sink.send(Message::Text(msg.into()))
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        match tokio::time::timeout(Duration::from_secs(15), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("CDP connection closed".into()),
-            Err(_) => {
+            if let Err(e) = sink.send(Message::Text(msg.into())).await {
                 self.pending.lock().expect("pending lock").remove(&id);
-                Err(format!("timed out waiting for {method}"))
+                self.closed.store(true, Ordering::SeqCst);
+                return Err(format!(
+                    "CDP connection closed while sending {method}: {e} — reconnect to resume capture"
+                ));
             }
         }
+        await_call_response(method, self.call_timeout, rx, &self.pending, id).await
     }
 }
 
@@ -560,6 +656,13 @@ impl SessionHandle {
         self.legacy.load(Ordering::SeqCst)
     }
 
+    /// True once the CDP socket has ended (reader task exit, send
+    /// failure, or disconnect). The app reports disconnected when this
+    /// is set, even though the handle object still exists.
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
     /// Re-apply interception patterns after rules/breakpoints change.
     /// Errors are surfaced in diagnostics; a Fetch refresh error falls
     /// back to legacy automatically.
@@ -568,34 +671,26 @@ impl SessionHandle {
     }
 
     pub async fn disconnect(self) {
-        // Resolve anything manually paused so the app is never left hanging,
-        // then disable interception before closing.
-        let ids: Vec<String> = self
-            .engine
-            .paused_list()
-            .iter()
-            .map(|p| p.id.clone())
-            .collect();
-        for id in ids {
-            self.engine.resolve_paused(
-                &id,
-                Resolution {
-                    action: "continue".into(),
-                    ..Default::default()
-                },
-            );
+        // Resolve anything manually paused so the app is never left hanging
+        // (exactly-once), then disable interception before closing. On an
+        // already-dead socket skip the disable calls entirely — they only
+        // produced the misleading double error on the Samsung bench.
+        self.engine.resolve_all_paused_continue();
+        if !self.is_closed() {
+            if self.is_legacy() {
+                let _ = self
+                    .client
+                    .call("Network.setRequestInterception", json!({"patterns": []}))
+                    .await;
+            } else {
+                let _ = self.client.call("Fetch.disable", json!({})).await;
+            }
         }
-        if self.is_legacy() {
-            let _ = self
-                .client
-                .call("Network.setRequestInterception", json!({"patterns": []}))
-                .await;
-        } else {
-            let _ = self.client.call("Fetch.disable", json!({})).await;
-        }
+        self.client.mark_closed();
         self.engine.update_diagnostics(|d| {
             d.mode = "none".into();
             d.active_patterns.clear();
+            d.verified = false;
         });
         self.reader.abort();
     }
@@ -774,6 +869,20 @@ async fn enable_interception(
     engine: &Engine,
     legacy_flag: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    if client.is_closed() {
+        // Dead socket: do not attempt Fetch then legacy against it (that
+        // double error masked the real problem on the Samsung bench).
+        let note = "CDP connection closed — reconnect to resume capture".to_owned();
+        engine.update_diagnostics(|d| {
+            d.connection_closed = true;
+            d.connection_note = Some(note.clone());
+            d.last_refresh_error = Some(note.clone());
+            d.mode = "none".into();
+            d.active_patterns.clear();
+            d.verified = false;
+        });
+        return Err(note);
+    }
     if legacy_flag.load(Ordering::SeqCst) {
         let patterns = legacy_patterns(engine);
         return match client
@@ -865,21 +974,43 @@ pub async fn connect(ws_url: &str, engine: Arc<Engine>) -> Result<SessionHandle,
         .map_err(|e| SessionError::Connect(e.to_string()))?;
     let (sink, mut read) = stream.split();
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    let closed = Arc::new(AtomicBool::new(false));
     let client = Arc::new(CdpClient {
         sink: tokio::sync::Mutex::new(sink),
         pending: pending.clone(),
         next_id: AtomicU64::new(0),
+        closed: closed.clone(),
+        call_timeout: CDP_CALL_TIMEOUT,
     });
 
     // Event channel from reader to dispatcher.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
     let reader_pending = pending.clone();
+    let reader_closed = closed.clone();
+    let reader_engine = engine.clone();
     let reader = tokio::spawn(async move {
-        while let Some(Ok(message)) = read.next().await {
+        let mut close_reason = "the TV closed the CDP socket".to_owned();
+        loop {
+            let message = match read.next().await {
+                Some(Ok(message)) => message,
+                Some(Err(e)) => {
+                    close_reason = format!("CDP socket error: {e}");
+                    break;
+                }
+                None => break,
+            };
             let text = match message {
                 Message::Text(t) => t.to_string(),
                 Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
-                Message::Close(_) => break,
+                Message::Close(frame) => {
+                    if let Some(frame) = frame {
+                        if !frame.reason.is_empty() {
+                            close_reason =
+                                format!("the TV closed the CDP socket ({})", frame.reason);
+                        }
+                    }
+                    break;
+                }
                 _ => continue,
             };
             let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -903,11 +1034,31 @@ pub async fn connect(ws_url: &str, engine: Arc<Engine>) -> Result<SessionHandle,
                 let _ = event_tx.send((method.to_owned(), params));
             }
         }
-        // Connection closed: fail all pending calls.
-        let mut map = reader_pending.lock().expect("pending lock");
-        for (_, tx) in map.drain() {
-            let _ = tx.send(Err("CDP connection closed".into()));
+        // v0.6.4 session-death handling: flag closed FIRST so new calls
+        // fail fast, fail pending calls, release anything manually paused
+        // exactly once, and publish diagnostics so state/GUI stop claiming
+        // "connected / live" while nothing is being captured.
+        reader_closed.store(true, Ordering::SeqCst);
+        {
+            let mut map = reader_pending.lock().expect("pending lock");
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(
+                    "CDP connection closed — reconnect to resume capture".into()
+                ));
+            }
         }
+        reader_engine.resolve_all_paused_continue();
+        let note = format!(
+            "CDP connection closed ({close_reason}) — capture stopped; reconnect to resume"
+        );
+        reader_engine.update_diagnostics(|d| {
+            d.connection_closed = true;
+            d.connection_note = Some(note.clone());
+            d.last_refresh_error = Some(note);
+            d.mode = "none".into();
+            d.active_patterns.clear();
+            d.verified = false;
+        });
     });
 
     // Capability verification (v0.4.4): Fetch.enable succeeding is not
@@ -962,11 +1113,23 @@ pub async fn connect(ws_url: &str, engine: Arc<Engine>) -> Result<SessionHandle,
             }
         }
     }
+    let already_closed = closed.load(Ordering::SeqCst);
     engine.update_diagnostics(|d| {
         *d = InterceptionDiagnostics {
             chrome_major: capabilities.chrome_major,
             browser_version: capabilities.browser_version.clone(),
             user_agent: capabilities.user_agent.clone(),
+            // A socket that died during probing stays reported as closed;
+            // the reset must not resurrect a "connected" session.
+            connection_closed: already_closed,
+            connection_note: if already_closed {
+                Some(
+                    "CDP connection closed during connect — capture stopped; reconnect to resume"
+                        .into(),
+                )
+            } else {
+                None
+            },
             ..InterceptionDiagnostics::default()
         };
     });
@@ -1061,6 +1224,11 @@ pub async fn connect(ws_url: &str, engine: Arc<Engine>) -> Result<SessionHandle,
         let legacy_pending: PendingActions = Arc::new(Mutex::new(HashMap::new()));
         let legacy_traffic_ids: TrafficIds = Arc::new(Mutex::new(HashMap::new()));
         let observed: ObservedTraffic = Arc::new(Mutex::new(HashMap::new()));
+        // v0.6.4: cap concurrent Network.getResponseBody calls. A TV app
+        // start fires dozens of assets at once; unbounded body fetches
+        // saturated the single CDP socket, inflated durations to the 15s
+        // call timeout, and bloated state JSON with binary bodies.
+        let body_fetch_semaphore = Arc::new(tokio::sync::Semaphore::new(4));
         while let Some((method, params)) = event_rx.recv().await {
             match method.as_str() {
                 "Fetch.requestPaused" => {
@@ -1141,8 +1309,17 @@ pub async fn connect(ws_url: &str, engine: Arc<Engine>) -> Result<SessionHandle,
                     let engine = dispatch_engine.clone();
                     let legacy_flag = dispatch_legacy.clone();
                     let observed = observed.clone();
+                    let body_fetch_semaphore = body_fetch_semaphore.clone();
                     tokio::spawn(async move {
-                        observe_finished(client, engine, legacy_flag, observed, params).await;
+                        observe_finished(
+                            client,
+                            engine,
+                            legacy_flag,
+                            observed,
+                            body_fetch_semaphore,
+                            params,
+                        )
+                        .await;
                     });
                 }
                 "Network.loadingFailed" => {
@@ -1434,6 +1611,12 @@ fn observe_response(engine: &Arc<Engine>, observed: &ObservedTraffic, params: &V
         };
         entry.view.response_status = status;
         entry.view.response_headers = headers.clone();
+        // responseReceived carries the authoritative resource type; keep
+        // it on the view so body-fetch eligibility sees Image/Font/Media
+        // even when requestWillBeSent omitted the type.
+        if let Some(resource_type) = params.get("type").and_then(|v| v.as_str()) {
+            entry.view.resource_type = Some(resource_type.to_owned());
+        }
         entry.traffic_id
     };
     engine.update_traffic(traffic_id, |entry| {
@@ -1549,13 +1732,59 @@ async fn watchdog_check(
     });
 }
 
+/// Should an observed (not intercepted) response body be fetched at all?
+/// Text/JSON APIs yes; binary assets and local files no. Fetching every
+/// start asset saturated the CDP socket on the Samsung bench, inflated
+/// durations to the call timeout, and bloated state JSON to megabytes
+/// of lossy-decoded binary nobody can read.
+fn should_fetch_observed_body(view: &RequestView) -> bool {
+    // Only http(s) has a fetchable, useful body; file:// app assets,
+    // data:/blob: and extension resources are skipped outright.
+    if !(view.url.starts_with("http://") || view.url.starts_with("https://")) {
+        return false;
+    }
+    if let Some(resource_type) = view.resource_type.as_deref() {
+        if ["image", "font", "media", "websocket"]
+            .iter()
+            .any(|t| resource_type.eq_ignore_ascii_case(t))
+        {
+            return false;
+        }
+    }
+    // Binary content types even when the resource type is missing/XHR.
+    if let Some(content_type) = view
+        .response_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+    {
+        const BINARY_PREFIXES: [&str; 8] = [
+            "image/",
+            "font/",
+            "video/",
+            "audio/",
+            "application/octet-stream",
+            "application/pdf",
+            "application/zip",
+            "application/font",
+        ];
+        if BINARY_PREFIXES.iter().any(|p| content_type.starts_with(p)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Loading finished: best-effort response body via Network.getResponseBody
-/// (some resource types / old engines refuse; the entry still completes).
+/// for text/JSON only, concurrency-capped (some resource types / old
+/// engines refuse; the entry still completes). Duration is stamped at
+/// finish time, before any body fetch, so queueing never inflates it.
 async fn observe_finished(
     client: Arc<CdpClient>,
     engine: Arc<Engine>,
     legacy_flag: Arc<AtomicBool>,
     observed: ObservedTraffic,
+    body_fetch_semaphore: Arc<tokio::sync::Semaphore>,
     params: Value,
 ) {
     // A matching request that finished without responseReceived reaching
@@ -1570,6 +1799,22 @@ async fn observe_finished(
         return;
     };
     let (traffic_id, started) = (entry.traffic_id, entry.started);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    engine.update_traffic(traffic_id, |entry| {
+        if entry.duration_ms.is_none() {
+            entry.duration_ms = Some(duration_ms);
+        }
+    });
+    if !should_fetch_observed_body(&entry.view) || client.is_closed() {
+        return;
+    }
+    // Bounded queue: if four fetches are already in flight for a while,
+    // skip this body rather than pile onto a busy TV socket.
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(Duration::from_secs(5), body_fetch_semaphore.acquire()).await
+    else {
+        return;
+    };
     let body = match client
         .call("Network.getResponseBody", json!({"requestId": request_id}))
         .await
@@ -1584,10 +1829,13 @@ async fn observe_finished(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
+                // Base64 that is not valid UTF-8 is binary; storing a
+                // lossy decode only bloats state. Text APIs stay.
                 BASE64
                     .decode(raw)
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .filter(|s| !s.is_empty())
             } else if raw.is_empty() {
                 None
             } else {
@@ -1596,18 +1844,15 @@ async fn observe_finished(
         }
         Err(_) => None,
     };
-    engine.update_traffic(traffic_id, |entry| {
-        if let Some(body) = &body {
+    if let Some(body) = &body {
+        engine.update_traffic(traffic_id, |entry| {
             // Do not overwrite a body a Fetch/legacy handler already set
             // on a merged entry.
             if entry.response_body.is_none() {
                 entry.response_body = Some(truncate(body));
             }
-        }
-        if entry.duration_ms.is_none() {
-            entry.duration_ms = Some(started.elapsed().as_millis() as u64);
-        }
-    });
+        });
+    }
 }
 
 fn observe_failed(engine: &Arc<Engine>, observed: &ObservedTraffic, params: &Value) {
@@ -4147,6 +4392,111 @@ mod tests {
             raw.contains(&format!("Content-Length: {}\r\n", patched.len())),
             "{raw}"
         );
+    }
+
+    #[test]
+    fn observed_body_fetch_skips_binary_and_local_assets() {
+        let view = |url: &str, resource_type: Option<&str>, ct: Option<&str>| RequestView {
+            method: "GET".into(),
+            url: url.into(),
+            resource_type: resource_type.map(str::to_owned),
+            response_headers: ct
+                .map(|c| [("content-type".into(), c.into())].into_iter().collect())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        // Text/JSON APIs are kept.
+        assert!(should_fetch_observed_body(&view(
+            "https://api.example.com/api/catalog",
+            Some("Fetch"),
+            Some("application/json")
+        )));
+        assert!(should_fetch_observed_body(&view(
+            "https://cdn.example.com/app.js",
+            Some("Script"),
+            Some("text/javascript")
+        )));
+        // Binary resource types are skipped even with a JSON-ish header.
+        for resource_type in ["Image", "Font", "Media", "image"] {
+            assert!(
+                !should_fetch_observed_body(&view(
+                    "https://cdn.example.com/asset.bin",
+                    Some(resource_type),
+                    Some("application/json")
+                )),
+                "{resource_type}"
+            );
+        }
+        // Local app assets and non-http schemes are skipped.
+        assert!(!should_fetch_observed_body(&view(
+            "file:///opt/usr/apps/abc/res/index.html",
+            Some("Document"),
+            Some("text/html")
+        )));
+        assert!(!should_fetch_observed_body(&view(
+            "data:image/png;base64,AAAA",
+            Some("Image"),
+            None
+        )));
+        // Binary content type under an XHR type is skipped.
+        assert!(!should_fetch_observed_body(&view(
+            "https://cdn.example.com/poster",
+            Some("XHR"),
+            Some("image/jpeg")
+        )));
+    }
+
+    #[tokio::test]
+    async fn cdp_call_timeout_is_clear_and_cleans_pending() {
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel::<Result<Value, String>>();
+        pending.lock().unwrap().insert(7, tx);
+        let err = await_call_response(
+            "Network.getResponseBody",
+            Duration::from_millis(50),
+            rx,
+            &pending,
+            7,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(err.contains("Network.getResponseBody"), "{err}");
+        assert!(pending.lock().unwrap().is_empty(), "pending entry leaked");
+    }
+
+    #[test]
+    fn resolve_all_paused_continue_is_exactly_once() {
+        let engine = Engine::new(RuleSet::default());
+        let (tx, mut rx) = oneshot::channel::<Resolution>();
+        engine.paused.lock().unwrap().insert(
+            "p1".into(),
+            PausedHandle {
+                info: PausedInfo {
+                    id: "p1".into(),
+                    stage: "request".into(),
+                    method: "GET".into(),
+                    url: "https://api.example.com/".into(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    status: None,
+                    rule_name: None,
+                },
+                resolve_tx: Some(tx),
+            },
+        );
+        assert_eq!(engine.resolve_all_paused_continue(), 1);
+        assert_eq!(rx.try_recv().unwrap().action, "continue");
+        // Second sweep and a late GUI resolve both find nothing.
+        assert_eq!(engine.resolve_all_paused_continue(), 0);
+        assert!(!engine.resolve_paused(
+            "p1",
+            Resolution {
+                action: "fail".into(),
+                ..Default::default()
+            }
+        ));
+        assert!(engine.paused_list().is_empty());
     }
 
     #[test]

@@ -68,7 +68,9 @@ struct SimState {
     legacy_patterns: Vec<Value>,
     response_bodies: std::collections::HashMap<String, String>,
     run_requested: bool,
-    custom_calls: std::collections::VecDeque<(String, String, Option<String>)>,
+    custom_calls: std::collections::VecDeque<(String, String, Option<String>, Option<String>)>,
+    /// v0.6.4 test hook: drop the CDP socket under the client.
+    close_requested: bool,
     connected: bool,
     commands: Vec<String>,
 }
@@ -128,11 +130,30 @@ impl Simulator {
     }
     /// Queue one custom app call (any method/URL/body) for E2E tests.
     pub fn run_call(&self, method: &str, url: &str, body: Option<&str>) {
+        self.run_typed_call(method, url, body, None);
+    }
+    /// Queue one custom app call with a CDP resource type (Image/Font/…).
+    pub fn run_typed_call(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&str>,
+        resource_type: Option<&str>,
+    ) {
         self.state
             .lock()
             .expect("sim lock")
             .custom_calls
-            .push_back((method.into(), url.into(), body.map(str::to_owned)));
+            .push_back((
+                method.into(),
+                url.into(),
+                body.map(str::to_owned),
+                resource_type.map(str::to_owned),
+            ));
+    }
+    /// v0.6.4: kill the CDP WebSocket like a TV app restart / socket drop.
+    pub fn drop_connection(&self) {
+        self.state.lock().expect("sim lock").close_requested = true;
     }
     pub fn outcomes(&self) -> Vec<AppOutcome> {
         self.state.lock().expect("sim lock").outcomes.clone()
@@ -165,6 +186,13 @@ fn backend_with(
     request_body: Option<&str>,
     request_headers: &BTreeMap<String, String>,
 ) -> (u16, String) {
+    if url.starts_with("file://")
+        || url.contains(".png")
+        || url.contains(".woff")
+        || url.contains(".mp4")
+    {
+        return (200, "BINARY-BODY-SHOULD-NOT-BE-FETCHED".into());
+    }
     if url.contains("/api/echo") {
         return (
             200,
@@ -208,36 +236,42 @@ fn backend_with(
     }
 }
 
-fn scripted_calls() -> Vec<(String, String, Option<String>)> {
+fn scripted_calls() -> Vec<(String, String, Option<String>, Option<String>)> {
     vec![
         (
             "GET".into(),
             "https://api.example.com/api/catalog?limit=10".into(),
+            None,
             None,
         ),
         (
             "POST".into(),
             "https://api.example.com/api/login".into(),
             Some(r#"{"username":"kilany","password":"hunter2"}"#.into()),
+            None,
         ),
         (
             "GET".into(),
             "https://api.example.com/api/profile".into(),
             None,
-        ),
-        (
-            "GET".into(),
-            "https://api.example.com/api/flaky".into(),
             None,
         ),
         (
             "GET".into(),
             "https://api.example.com/api/flaky".into(),
             None,
+            None,
         ),
         (
             "GET".into(),
             "https://api.example.com/api/flaky".into(),
+            None,
+            None,
+        ),
+        (
+            "GET".into(),
+            "https://api.example.com/api/flaky".into(),
+            None,
             None,
         ),
     ]
@@ -498,6 +532,11 @@ async fn handle_ws(stream: TcpStream, state: Arc<Mutex<SimState>>, config: Simul
     state.lock().expect("sim lock").connected = true;
     let mut counter = 0u64;
     loop {
+        if state.lock().expect("sim lock").close_requested {
+            state.lock().expect("sim lock").close_requested = false;
+            let _ = ws.send(Message::Close(None)).await;
+            break;
+        }
         let (run, custom) = {
             let mut s = state.lock().expect("sim lock");
             // Calls run as soon as the Network domain is on, even with no
@@ -541,7 +580,7 @@ async fn handle_ws(stream: TcpStream, state: Arc<Mutex<SimState>>, config: Simul
                 }}),
             )
             .await;
-            for (method, url, body) in calls {
+            for (method, url, body, resource_type) in calls {
                 counter += 1;
                 match simulate_call(
                     &mut ws,
@@ -551,6 +590,7 @@ async fn handle_ws(stream: TcpStream, state: Arc<Mutex<SimState>>, config: Simul
                     &method,
                     &url,
                     body.as_deref(),
+                    resource_type.as_deref().unwrap_or("Fetch"),
                 )
                 .await
                 {
@@ -583,8 +623,17 @@ async fn wait_resolution(
     config: &SimulatorConfig,
     mut answer: impl FnMut(&str, &Value) -> Option<Value>,
 ) -> Option<(String, Value)> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        match tokio::time::timeout(std::time::Duration::from_secs(30), ws.next()).await {
+        if state.lock().expect("sim lock").close_requested {
+            state.lock().expect("sim lock").close_requested = false;
+            let _ = ws.send(Message::Close(None)).await;
+            return None;
+        }
+        if tokio::time::Instant::now() > deadline {
+            return None;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(100), ws.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     continue;
@@ -612,6 +661,8 @@ async fn wait_resolution(
                     _ => handle_command(ws, state, config, &value).await,
                 }
             }
+            // 100ms poll tick (close/deadline checks above), not a failure.
+            Err(_) => continue,
             _ => return None,
         }
     }
@@ -684,6 +735,7 @@ async fn emit_request_will_be_sent(
     url: &str,
     headers: &BTreeMap<String, String>,
     body: Option<&str>,
+    resource_type: &str,
 ) {
     send_json(
         ws,
@@ -693,12 +745,13 @@ async fn emit_request_will_be_sent(
             "documentURL": "https://tv.example.com/app",
             "request": {"url": url, "method": method, "headers": headers, "postData": body},
             "timestamp": network_timestamp(),
-            "type": "Fetch",
+            "type": resource_type,
         }}),
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn emit_response_received(
     ws: &mut WsStream,
     state: &Arc<Mutex<SimState>>,
@@ -707,6 +760,7 @@ async fn emit_response_received(
     status: u16,
     headers: &BTreeMap<String, String>,
     body: &str,
+    resource_type: &str,
 ) {
     state
         .lock()
@@ -719,7 +773,7 @@ async fn emit_response_received(
             "requestId": request_id,
             "loaderId": "sim-loader",
             "timestamp": network_timestamp(),
-            "type": "Fetch",
+            "type": resource_type,
             "response": {
                 "url": url, "status": status, "statusText": "",
                 "headers": headers, "mimeType": "application/json",
@@ -795,6 +849,7 @@ fn raw_outcome(method: &str, url: &str, raw_b64: &str) -> AppOutcome {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn simulate_call(
     ws: &mut WsStream,
     state: &Arc<Mutex<SimState>>,
@@ -803,6 +858,7 @@ async fn simulate_call(
     method: &str,
     url: &str,
     body: Option<&str>,
+    resource_type: &str,
 ) -> Option<AppOutcome> {
     let request_id = format!("sim-req-{counter}");
     let (network_enabled, fetch_enabled, legacy, patterns, legacy_patterns) = {
@@ -823,7 +879,8 @@ async fn simulate_call(
     .collect();
 
     if network_enabled {
-        emit_request_will_be_sent(ws, &request_id, method, url, &headers, body).await;
+        emit_request_will_be_sent(ws, &request_id, method, url, &headers, body, resource_type)
+            .await;
     }
 
     if legacy
@@ -872,6 +929,7 @@ async fn simulate_call(
                         status,
                         &outcome.headers,
                         body,
+                        resource_type,
                     )
                     .await;
                     emit_loading_finished(ws, &request_id, body).await;
@@ -910,6 +968,7 @@ async fn simulate_call(
                 status,
                 &response_headers,
                 &body,
+                resource_type,
             )
             .await;
         }
@@ -1028,6 +1087,7 @@ async fn simulate_call(
                             status,
                             &outcome.headers,
                             body,
+                            resource_type,
                         )
                         .await;
                         emit_loading_finished(ws, &request_id, body).await;
@@ -1079,6 +1139,7 @@ async fn simulate_call(
                     fetch_enabled,
                     &patterns,
                     network_enabled,
+                    resource_type,
                 )
                 .await;
             }
@@ -1097,6 +1158,7 @@ async fn simulate_call(
         fetch_enabled,
         &patterns,
         network_enabled,
+        resource_type,
     )
     .await
 }
@@ -1115,6 +1177,7 @@ async fn finish_with_backend(
     fetch_enabled: bool,
     patterns: &[Value],
     network_enabled: bool,
+    resource_type: &str,
 ) -> Option<AppOutcome> {
     let (status, body) = backend_with(method, effective_url, request_body, request_headers);
     if network_enabled {
@@ -1126,6 +1189,7 @@ async fn finish_with_backend(
             status,
             &backend_response_headers(&body),
             &body,
+            resource_type,
         )
         .await;
     }

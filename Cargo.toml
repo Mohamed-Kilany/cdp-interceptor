@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/device", "crates/app", "crates/simulator"]
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Mohamed Kilany and contributors"]
