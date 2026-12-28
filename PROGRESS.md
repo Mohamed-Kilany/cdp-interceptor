@@ -3,6 +3,33 @@
 Started 2026-12-26. Local build only; nothing is pushed anywhere. Kilany will restore
 `Mohamed-Kilany/CDPInterceptor` access once the Linux build is verified.
 
+## v0.6.0 — enterprise UI: Charles structure + Jira density (2026-12-28)
+
+Kilany: v0.5.1 "looks REALLY AI-made"; learn from Charles Proxy (grouping
+structure view + sequence view) and Jira (compact look and feel); make it
+enterprise-level. Changes: light Atlassian/Jira theme by default
+(#0052CC primary, neutral grays, 3px radius, hairline borders, lozenge
+badges, dense tables/forms), dark theme as Charles-like neutral gray;
+gradients/glow/oversized rounded cards removed; Charles layout in Traffic
+— structure tree pane (host -> path segment -> path, counts,
+click-to-filter, toggleable) beside the sequence table and inspector;
+bottom status bar (connection, mode, counts). Icon rail kept. All
+features/IDs/API preserved; simulator still debug-only.
+
+## v0.5.2 — rules persistence fix (2026-12-28)
+
+Rules were saved to the OS config directory (`%APPDATA%` on Windows,
+`~/.config` elsewhere), ignoring the `.cdp-interceptor` working
+directory and `CDP_INTERCEPTOR_HOME`. On a PC where the server runs
+under a different Windows account than the person launching it, rules
+saved by one launch were invisible to the next. Rules now live in
+`<working_dir>/rules.json` beside `devices.json`, with one-time
+migration from the old location, atomic temp-file-plus-rename saves,
+and a corrupt file kept aside (`rules.json.corrupt-<unix>`) instead of
+being silently overwritten. Three new tests (round-trip, legacy
+migration, corrupt preservation); 109/109 workspace tests, clippy
+`-D warnings` clean.
+
 ## SignPath removed (2026-12-27)
 Kilany confirmed SignPath is removed. Deleted the sign-windows job and all
 signing wiring from release.yml (releases publish unsigned archives with

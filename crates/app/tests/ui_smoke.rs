@@ -1,4 +1,4 @@
-//! v0.5.1 UI smoke tests: compact icon-rail shell, no slogans.
+//! UI smoke tests: compact icon-rail shell, no slogans, enterprise design.
 const HTML: &str = include_str!("../assets/index.html");
 const CSS: &str = include_str!("../assets/app.css");
 const JS: &str = include_str!("../assets/app.js");
@@ -34,7 +34,10 @@ fn shell_has_topbar_nav_and_views() {
             "missing nav {view}"
         );
     }
-    assert!(HTML.contains("data-theme=\"dark\""), "dark-first");
+    assert!(
+        HTML.contains("data-theme=\"light\""),
+        "light enterprise default"
+    );
     assert!(
         !HTML.contains("Try the simulator"),
         "simulator must stay hidden"
@@ -44,7 +47,7 @@ fn shell_has_topbar_nav_and_views() {
 #[test]
 fn css_design_system_and_hidden_guard() {
     assert!(CSS.contains("[hidden] { display: none !important; }"));
-    assert!(CSS.contains("html[data-theme=\"light\"]"));
+    assert!(CSS.contains("html[data-theme=\"dark\"]"));
     assert!(CSS.contains(".toast-stack"));
     assert!(CSS.contains("@media(max-width:900px)"));
     assert!(CSS.contains("prefers-reduced-motion"));
@@ -88,4 +91,35 @@ fn compact_icon_rail_no_slogans() {
     assert!(HTML.contains("How it works"));
     assert!(HTML.contains("Troubleshooting"));
     assert!(HTML.contains("Security warning"));
+}
+
+#[test]
+fn enterprise_charles_jira_design() {
+    // Charles: structure tree pane + sequence + status bar in the shell.
+    for id in [
+        "structure-pane",
+        "structure-tree",
+        "structure-toggle",
+        "status-bar",
+        "sb-counts",
+    ] {
+        assert!(HTML.contains(id), "missing #{id}");
+    }
+    assert!(JS.contains("renderStructureTree"));
+    assert!(JS.contains("data-tree-filter"));
+    // Jira/Atlassian: flat, 3px radius, #0052CC primary, lozenges.
+    assert!(CSS.contains("--accent:#0052CC"));
+    assert!(CSS.contains("--radius:3px"));
+    assert!(CSS.contains(".tree-node"));
+    assert!(CSS.contains(".status-bar"));
+    // No AI-made tells in the v0.6 layer: it must not reintroduce gradients.
+    let v06 = CSS
+        .rsplit("v0.6.0 — enterprise design")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !v06.contains("linear-gradient") && !v06.contains("radial-gradient"),
+        "v0.6 layer must stay flat"
+    );
+    assert!(!v06.contains("backdrop-filter:blur"), "no glass blur");
 }

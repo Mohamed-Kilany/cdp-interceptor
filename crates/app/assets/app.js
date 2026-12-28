@@ -181,6 +181,7 @@ const ui = {
   servletDirty: false,
   // v0.3
   trafficView: "sequence",  // sequence | structure | timeline
+  structureOpen: true,      // Charles-style structure tree pane
   flowExpr: "", flowMatches: null, flowMatchesFor: null, flowError: "",
   browserCatalog: null,     // {browsers, presets, throttle_presets} from /api/browsers
   browserCatalogLoading: false,
@@ -367,6 +368,7 @@ function connectEvents() {
 /* --------------------------- Navigation --------------------------- */
 
 function showView(view) {
+  if (!view || !VIEW_TITLES[view]) return;
   ui.view = view;
   $$(".nav-item").forEach((btn) => {
     const active = btn.dataset.view === view;
@@ -1274,13 +1276,15 @@ function renderTraffic() {
     "#" + state.connection.status + "#" + state.rules.length +
     "#" + ui.trafficView + "#" + ($("#flow-filter") ? $("#flow-filter").value : "") +
     "#" + (ui.flowMatchesFor || "") + ":" + (ui.flowMatches ? ui.flowMatches.size : -1) +
-    "#" + focusHostsList().join(",") + "#" + JSON.stringify(state.saved_filters);
+    "#" + focusHostsList().join(",") + "#" + JSON.stringify(state.saved_filters) +
+    "#" + (ui.structureOpen ? "tree" : "notree");
   if (unchanged("traffic", signature)) { renderTrafficDetail(); return; }
   const items = filteredTraffic().slice().reverse(); // newest first
   const body = $("#traffic-body");
   const empty = $("#traffic-empty");
 
   renderSavedFilterChips();
+  renderStructureTree();
   const flowVal = $("#flow-filter") ? $("#flow-filter").value.trim() : "";
   $("#traffic-meta").textContent = state.traffic.length === 0 ? "" :
     "Showing " + items.length + " of " + state.traffic.length + " requests" +
@@ -1342,6 +1346,49 @@ function renderTraffic() {
 
   renderTrafficAlt(items);
   renderTrafficDetail();
+}
+
+
+/* Charles-style structure tree: host -> first path segment -> path,
+   with counts. Clicking a node filters the sequence table. */
+function renderStructureTree() {
+  const pane = $("#structure-pane");
+  const tree = $("#structure-tree");
+  if (!pane || !tree) return;
+  pane.hidden = !ui.structureOpen;
+  if (!ui.structureOpen) return;
+  const active = $("#traffic-filter").value.trim();
+  if (state.traffic.length === 0) {
+    tree.innerHTML = '<p class="structure-empty">No traffic yet.</p>';
+    return;
+  }
+  const hosts = new Map();
+  for (const item of state.traffic) {
+    const host = item.host || hostOf(item.url) || "(no host)";
+    const path = (item.path || pathOf(item.url) || "/").split("?")[0];
+    const seg = "/" + (path.split("/").filter(Boolean)[0] || "");
+    if (!hosts.has(host)) hosts.set(host, { count: 0, segs: new Map() });
+    const h = hosts.get(host); h.count += 1;
+    if (!h.segs.has(seg)) h.segs.set(seg, { count: 0, paths: new Map() });
+    const g = h.segs.get(seg); g.count += 1;
+    g.paths.set(path, (g.paths.get(path) || 0) + 1);
+  }
+  const node = (label, filter, count, cls) =>
+    '<button type="button" class="tree-node ' + cls +
+    (active === filter ? " is-active" : "") + '" data-tree-filter="' + esc(filter) +
+    '" title="Filter sequence to ' + esc(filter) + '"><span class="tree-label">' +
+    esc(label) + '</span><span class="tree-count">' + count + "</span></button>";
+  tree.innerHTML = Array.from(hosts.entries()).sort().map(([host, h]) =>
+    '<details class="tree-host" open><summary>' + node(host, host, h.count, "tree-node--host") +
+    "</summary>" +
+    Array.from(h.segs.entries()).sort().map(([seg, g]) =>
+      '<details class="tree-seg" open><summary>' +
+      node(seg === "/" ? "/ (root)" : seg, host + (seg === "/" ? "/" : seg), g.count, "tree-node--seg") +
+      "</summary>" +
+      Array.from(g.paths.entries()).sort().map(([path, n]) =>
+        node(path, host + path, n, "tree-node--path")).join("") +
+      "</details>").join("") +
+    "</details>").join("");
 }
 
 /* Structure (host > path tree) and Timeline (start + duration bars)
@@ -4764,7 +4811,7 @@ function renderAll() {
 /* --------------------------- Event wiring --------------------------- */
 
 function bindEvents() {
-  $$(".nav-item").forEach((btn) =>
+  $$(".nav-item[data-view]").forEach((btn) =>
     btn.addEventListener("click", () => { showView(btn.dataset.view); renderConnection(); }));
 
   $("#connect-btn").addEventListener("click", () => showView("home"));
@@ -5077,6 +5124,30 @@ function bindEvents() {
       selectTraffic(row.dataset.trafficId);
     }
   });
+  const structureToggle = $("#structure-toggle");
+  if (structureToggle) structureToggle.addEventListener("click", () => {
+    ui.structureOpen = !ui.structureOpen;
+    structureToggle.setAttribute("aria-pressed", String(ui.structureOpen));
+    delete renderSignatures.traffic;
+    renderTraffic();
+  });
+  const structureTree = $("#structure-tree");
+  if (structureTree) structureTree.addEventListener("click", (event) => {
+    const nodeBtn = event.target.closest("[data-tree-filter]");
+    if (!nodeBtn) return;
+    event.preventDefault();
+    const filter = $("#traffic-filter");
+    filter.value = filter.value.trim() === nodeBtn.dataset.treeFilter
+      ? "" : nodeBtn.dataset.treeFilter;
+    delete renderSignatures.traffic;
+    renderTraffic();
+  });
+  const structureClear = $("#structure-clear");
+  if (structureClear) structureClear.addEventListener("click", () => {
+    $("#traffic-filter").value = "";
+    delete renderSignatures.traffic;
+    renderTraffic();
+  });
   const applyFocusHosts = async () => {
     const hosts = $("#focus-hosts").value.split(",").map((x) => x.trim()).filter(Boolean);
     try {
@@ -5385,6 +5456,16 @@ document.addEventListener("DOMContentLoaded", init);
         const on = !!state.breakpoints.request;
         pauseBtn.setAttribute("aria-pressed", String(on));
         pauseBtn.textContent = on ? "Resume all" : "Pause all";
+      }
+      const sbConn = document.querySelector("#sb-connection");
+      if (sbConn) {
+        const connText = document.querySelector("#connection-pill-text");
+        sbConn.textContent = connText ? connText.textContent : "";
+        document.querySelector("#sb-mode").textContent = pill.textContent;
+        const rulesOn = (state.rules || []).filter((r) => r.enabled).length;
+        document.querySelector("#sb-counts").textContent =
+          (state.traffic || []).length + " requests · " + rulesOn + " rules on" +
+          (paused ? " · " + paused + " paused" : "");
       }
       if (window.__cdpLiveTail && ui && ui.view === "traffic") {
         const scroller = document.querySelector(".traffic-scroll, #traffic-table-wrap");

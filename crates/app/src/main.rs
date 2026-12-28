@@ -364,7 +364,18 @@ fn servlet_status_json(state: &AppState, servlet: &Option<ServletHandle>) -> Val
     }
 }
 
-fn rules_file() -> Option<PathBuf> {
+/// Rules live in the working directory (`~/.cdp-interceptor`, or
+/// `CDP_INTERCEPTOR_HOME`) beside `devices.json`, so every launch that
+/// shares the tool store sees the same rules. Before v0.5.2 they were
+/// kept in the OS config directory (`%APPDATA%` / `~/.config`), which
+/// is per Windows account: a server started under one account saved
+/// rules another account's launch could not see.
+fn rules_file() -> PathBuf {
+    store::working_dir().join("rules.json")
+}
+
+/// Pre-v0.5.2 location, read once for migration.
+fn legacy_rules_file() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -373,10 +384,38 @@ fn rules_file() -> Option<PathBuf> {
 }
 
 fn load_rules() -> RuleSet {
-    if let Some(path) = rules_file() {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(set) = serde_json::from_str::<RuleSet>(&text) {
-                return set;
+    load_rules_from(&rules_file(), legacy_rules_file().as_deref())
+}
+
+fn load_rules_from(path: &std::path::Path, legacy: Option<&std::path::Path>) -> RuleSet {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<RuleSet>(&text) {
+            Ok(set) => return set,
+            Err(e) => {
+                // Never silently discard a rules file we cannot parse:
+                // keep it aside so the next save cannot overwrite it.
+                let backup = path.with_extension(format!("json.corrupt-{}", now_unix()));
+                eprintln!(
+                    "Saved rules '{}' are not valid JSON ({e}); keeping a copy at '{}' and starting from the built-in rules.",
+                    path.display(),
+                    backup.display()
+                );
+                let _ = std::fs::rename(path, &backup);
+            }
+        },
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("Could not read saved rules '{}': {e}", path.display());
+        }
+        Err(_) => {}
+    }
+    // One-time migration from the pre-v0.5.2 OS-config location.
+    if let Some(legacy) = legacy {
+        if legacy != path {
+            if let Ok(text) = std::fs::read_to_string(legacy) {
+                if let Ok(set) = serde_json::from_str::<RuleSet>(&text) {
+                    save_rules_to(path, &set);
+                    return set;
+                }
             }
         }
     }
@@ -384,13 +423,33 @@ fn load_rules() -> RuleSet {
 }
 
 fn save_rules(set: &RuleSet) {
-    if let Some(path) = rules_file() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    save_rules_to(&rules_file(), set);
+}
+
+/// Atomic save (temp file + rename) so a crash mid-write cannot
+/// truncate the only copy of the user's rules.
+fn save_rules_to(path: &std::path::Path, set: &RuleSet) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(parent) {
+        eprintln!(
+            "Could not create working directory '{}': {e}",
+            parent.display()
+        );
+        return;
+    }
+    let text = match serde_json::to_string_pretty(set) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("Could not serialise rules: {e}");
+            return;
         }
-        if let Ok(text) = serde_json::to_string_pretty(set) {
-            let _ = std::fs::write(path, text);
-        }
+    };
+    let tmp = parent.join(format!(".rules.json.tmp-{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("Could not save rules to '{}': {e}", path.display());
     }
 }
 
@@ -2758,5 +2817,63 @@ async fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rules_persistence_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cdp-interceptor-rules-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn rules_round_trip_through_working_dir_file() {
+        let dir = temp_dir("round-trip");
+        let path = dir.join("rules.json");
+        let mut set = builtin_ruleset();
+        set.rules.clear();
+        save_rules_to(&path, &set);
+        let loaded = load_rules_from(&path, None);
+        assert_eq!(loaded.rules.len(), 0);
+        assert_eq!(loaded.scenarios.len(), set.scenarios.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_rules_migrate_once() {
+        let dir = temp_dir("legacy");
+        let legacy = dir.join("legacy").join("rules.json");
+        let path = dir.join("home").join("rules.json");
+        let mut set = builtin_ruleset();
+        set.rules.clear();
+        save_rules_to(&legacy, &set);
+        let loaded = load_rules_from(&path, Some(&legacy));
+        assert_eq!(loaded.rules.len(), 0);
+        assert!(path.exists(), "migration writes the new location");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_rules_are_kept_aside_not_overwritten() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("rules.json");
+        std::fs::write(&path, "{not json").expect("write corrupt");
+        let loaded = load_rules_from(&path, None);
+        assert_eq!(loaded.rules.len(), builtin_ruleset().rules.len());
+        assert!(!path.exists(), "corrupt file moved aside");
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(kept.len(), 1, "corrupt copy preserved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

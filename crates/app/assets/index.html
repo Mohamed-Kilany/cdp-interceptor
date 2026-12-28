@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
+<meta name="color-scheme" content="light dark">
 <title>CDPInterceptor</title>
 <link rel="stylesheet" href="app.css">
 </head>
@@ -18,7 +18,7 @@
         <svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true">
           <rect x="2.5" y="5" width="27" height="19" rx="3.5" stroke="currentColor" stroke-width="2.4"/>
           <path d="M11 28.5h10" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
-          <path d="M8 14.5h6l2.2-4 3 7 2.2-3H24" stroke="#2dd4bf" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M8 14.5h6l2.2-4 3 7 2.2-3H24" stroke="#4C9AFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
       </div>
     </div>
@@ -222,7 +222,8 @@
               </select>
             </div>
             <div class="toolbar-spacer"></div>
-            <button type="button" class="btn btn--primary" id="compose-open-btn">+ Compose request</button>
+            <button type="button" class="btn btn--secondary" id="structure-toggle" aria-pressed="true" title="Show or hide the structure tree (grouped by host and path)">Structure</button>
+            <button type="button" class="btn btn--primary" id="compose-open-btn">Compose request</button>
             <button type="button" class="btn btn--secondary" id="import-har-btn">Import HAR</button>
             <input type="file" id="import-har-file" accept=".har,application/json" class="visually-hidden" aria-label="Choose a HAR file to import">
             <button type="button" class="btn btn--secondary" id="export-har-btn">Export HAR</button>
@@ -265,6 +266,10 @@
         </div>
 
         <div class="traffic-layout" id="traffic-layout">
+          <aside class="card structure-pane" id="structure-pane" aria-label="Structure: traffic grouped by host and path">
+            <div class="structure-head"><span>Structure</span><button type="button" class="btn btn--secondary btn--small" id="structure-clear" title="Clear the structure filter">All hosts</button></div>
+            <div class="structure-tree" id="structure-tree"></div>
+          </aside>
           <div class="card table-card">
             <div class="table-wrap">
               <table class="traffic-table">
@@ -1069,6 +1074,15 @@
         </div>
       </section>
     </main>
+    <footer class="status-bar" aria-label="Status">
+      <span id="sb-connection">Not connected</span>
+      <span class="sb-sep" aria-hidden="true">|</span>
+      <span id="sb-mode">Pass-through</span>
+      <span class="sb-sep" aria-hidden="true">|</span>
+      <span id="sb-counts">0 requests</span>
+      <span class="sb-spacer"></span>
+      <span id="sb-version">CDPInterceptor</span>
+    </footer>
   </div>
 </div>
 
