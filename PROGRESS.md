@@ -519,3 +519,7 @@ fires first request; scenario-off rule named in diagnostics then arms
 when scenario switched on; fetch-silent Chrome 87 pre-enabled rule
 watchdog seen=1 -> legacy -> replaced). 102/102 workspace tests,
 clippy `-D warnings` clean, fmt clean. Real-TV retest pending Kilany.
+
+## 2026-12-28 v0.6.3 Samsung SDB single-client
+
+Kilany proved sdb connected (QA55Q60DAUXZN); direct handshake EOF was sdbd single-client behaviour while Samsung sdb server holds session. All CNXN banner variants EOF byte-wise. Fallback: ride local sdb server smart-socket transport 127.0.0.1:26099 for shell/capability/sync/tcp-forward when direct handshake closes; native direct remains primary. Banner trailing NUL removed to match impresario. 113/113 tests.

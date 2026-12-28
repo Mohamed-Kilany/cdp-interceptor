@@ -15,6 +15,13 @@
 //! package is pushed to the TV's `sdk_toolpath` staging directory and
 //! installed with `0 vd_appinstall`, verified in `0 vd_applist`, and
 //! debug-launched.
+//!
+//! Single-client TVs: sdbd drops a second direct client at handshake
+//! (early EOF, zero bytes) while Samsung's own `sdb` server holds the
+//! session - observed live 2026-12-28 on QA55Q60DAUXZN. When that
+//! happens we fall back to that local sdb server's smart-socket
+//! transport (127.0.0.1:26099) if present; native direct stays primary
+//! and no sdb binary is required when it is not running.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -187,6 +194,9 @@ pub fn platform_requires_signing(version: &str) -> bool {
 /// connection, which keeps stream bookkeeping simple and robust.
 pub struct SdbConnection {
     stream: TcpStream,
+    /// Some(serial) when riding a local Samsung sdb server transport
+    /// instead of speaking the wire protocol directly to the TV.
+    via_server: Option<String>,
     pub banner: String,
     next_local_id: u32,
     max_data: u32,
@@ -211,6 +221,7 @@ impl SdbConnection {
         let _ = stream.set_nodelay(true);
         let mut connection = Self {
             stream,
+            via_server: None,
             banner: String::new(),
             next_local_id: 1,
             max_data: MAX_DATA,
@@ -218,8 +229,58 @@ impl SdbConnection {
             remote_id: 0,
             buffered: Vec::new(),
         };
-        connection.handshake(host).await?;
-        Ok(connection)
+        match connection.handshake(host).await {
+            Ok(()) => Ok(connection),
+            Err(error) => {
+                // sdbd is single-client: while Samsung's sdb server holds
+                // the session it closes a second direct handshake with
+                // zero bytes (early EOF). Ride that server if present.
+                match Self::connect_via_local_server(host, port).await {
+                    Ok(server) => Ok(server),
+                    Err(_) => Err(DeviceError::msg(format!(
+                        "{error} The TV closed the SDB handshake without replying. If Samsung's                          sdb/Tizen Studio is connected to this TV, it holds the TV's single SDB                          session: run `sdb kill-server` (or disconnect it) and try again, or                          keep it running and CDPInterceptor will use it automatically."
+                    ))),
+                }
+            }
+        }
+    }
+
+    async fn connect_via_local_server(host: &str, port: u16) -> Result<Self> {
+        let serial = format!("{host}:{port}");
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(3),
+            TcpStream::connect(("127.0.0.1", 26099)),
+        )
+        .await
+        .map_err(|_| DeviceError::msg("no local sdb server"))??;
+        let _ = stream.set_nodelay(true);
+        server_request(&mut stream, &format!("host:transport:{serial}")).await?;
+        Ok(Self {
+            stream,
+            via_server: Some(serial),
+            banner: "via local sdb server".to_string(),
+            next_local_id: 1,
+            max_data: MAX_DATA,
+            local_id: 0,
+            remote_id: 0,
+            buffered: Vec::new(),
+        })
+    }
+
+    /// Open a service on a fresh server-transport connection (the
+    /// transport is consumed by one service, like adb smart sockets).
+    async fn server_service(&mut self, service: &str) -> Result<()> {
+        let serial = self.via_server.clone().unwrap_or_default();
+        // Reconnect if a previous service already consumed the stream.
+        if self.local_id != 0 {
+            *self = Self::connect_via_local_server(
+                serial.rsplit_once(':').map(|(h, _)| h).unwrap_or(&serial),
+                DEFAULT_SDB_PORT,
+            )
+            .await?;
+        }
+        self.local_id = 1;
+        server_request(&mut self.stream, service).await
     }
 
     async fn handshake(&mut self, host: &str) -> Result<()> {
@@ -229,7 +290,7 @@ impl SdbConnection {
                 command: CMD_CNXN,
                 arg0: CLIENT_VERSION,
                 arg1: MAX_DATA,
-                data: format!("host::cdp-interceptor-sdb:{}\0", std::env::consts::OS).into_bytes(),
+                data: format!("host::cdp-interceptor-sdb:{}", std::env::consts::OS).into_bytes(),
             },
         )
         .await?;
@@ -439,6 +500,14 @@ impl SdbConnection {
 
     /// Run a TV shell verb, e.g. `shell("0 vd_applist")`, collecting output.
     pub async fn shell(&mut self, verb: &str) -> Result<String> {
+        if self.via_server.is_some() {
+            self.server_service(&format!("shell:{verb}")).await?;
+            let mut out = Vec::new();
+            tokio::time::timeout(OPERATION_TIMEOUT, self.stream.read_to_end(&mut out))
+                .await
+                .map_err(|_| DeviceError::msg("Timed out waiting for the TV (sdb server)."))??;
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
         self.open_stream(&format!("shell:{verb}")).await?;
         let bytes = self.read_to_end_bytes().await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -446,6 +515,14 @@ impl SdbConnection {
 
     /// Read the TV capability dictionary (`capability:` service).
     pub async fn capability(&mut self) -> Result<TizenCapabilities> {
+        if self.via_server.is_some() {
+            self.server_service("capability:").await?;
+            let mut out = Vec::new();
+            tokio::time::timeout(OPERATION_TIMEOUT, self.stream.read_to_end(&mut out))
+                .await
+                .map_err(|_| DeviceError::msg("Timed out waiting for the TV (sdb server)."))??;
+            return Ok(parse_capabilities(&out));
+        }
         self.open_stream("capability:").await?;
         let bytes = self.read_to_end_bytes().await?;
         Ok(parse_capabilities(&bytes))
@@ -453,6 +530,9 @@ impl SdbConnection {
 
     /// Push bytes to a remote path through the SDB sync service.
     pub async fn push_bytes(&mut self, bytes: &[u8], remote: &str) -> Result<()> {
+        if self.via_server.is_some() {
+            return self.push_bytes_via_server(bytes, remote).await;
+        }
         self.open_stream("sync:").await?;
         let mut header = Vec::with_capacity(8 + remote.len());
         header.extend_from_slice(b"SEND");
@@ -475,6 +555,51 @@ impl SdbConnection {
         done.extend_from_slice(&modified.to_le_bytes());
         self.send_wrte(&done).await?;
         let (id, message) = self.read_sync_response().await?;
+        match id.as_str() {
+            "OKAY" => Ok(()),
+            "FAIL" => Err(DeviceError::msg(format!(
+                "The TV refused the package upload: {}",
+                String::from_utf8_lossy(&message)
+            ))),
+            other => Err(DeviceError::msg(format!(
+                "Unexpected sync response from the TV ({other})."
+            ))),
+        }
+    }
+
+    async fn push_bytes_via_server(&mut self, bytes: &[u8], remote: &str) -> Result<()> {
+        self.server_service("sync:").await?;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"SEND");
+        frame.extend_from_slice(&(remote.len() as u32).to_le_bytes());
+        frame.extend_from_slice(remote.as_bytes());
+        self.stream.write_all(&frame).await?;
+        for chunk in bytes.chunks(64 * 1024) {
+            let mut payload = Vec::with_capacity(8 + chunk.len());
+            payload.extend_from_slice(b"DATA");
+            payload.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            payload.extend_from_slice(chunk);
+            self.stream.write_all(&payload).await?;
+        }
+        let modified = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let mut done = Vec::with_capacity(8);
+        done.extend_from_slice(b"DONE");
+        done.extend_from_slice(&modified.to_le_bytes());
+        self.stream.write_all(&done).await?;
+        self.stream.flush().await?;
+        let mut header = [0u8; 8];
+        tokio::time::timeout(OPERATION_TIMEOUT, self.stream.read_exact(&mut header))
+            .await
+            .map_err(|_| DeviceError::msg("Timed out waiting for sync reply (sdb server)."))??;
+        let id = String::from_utf8_lossy(&header[..4]).into_owned();
+        let length = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let mut message = vec![0u8; length.min(64 * 1024)];
+        if !message.is_empty() {
+            self.stream.read_exact(&mut message).await?;
+        }
         match id.as_str() {
             "OKAY" => Ok(()),
             "FAIL" => Err(DeviceError::msg(format!(
@@ -517,6 +642,38 @@ impl SdbConnection {
                 _ => {}
             }
         }
+    }
+}
+
+/// One adb/sdb smart-socket request: 4-hex length prefix, then OKAY/FAIL.
+async fn server_request(stream: &mut TcpStream, request: &str) -> Result<()> {
+    stream
+        .write_all(format!("{:04x}{request}", request.len()).as_bytes())
+        .await?;
+    stream.flush().await?;
+    let mut status = [0u8; 4];
+    tokio::time::timeout(OPERATION_TIMEOUT, stream.read_exact(&mut status))
+        .await
+        .map_err(|_| DeviceError::msg("Timed out talking to the local sdb server."))??;
+    match &status {
+        b"OKAY" => Ok(()),
+        b"FAIL" => {
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).await?;
+            let length = usize::from_str_radix(&String::from_utf8_lossy(&len), 16).unwrap_or(0);
+            let mut message = vec![0u8; length.min(4096)];
+            if !message.is_empty() {
+                stream.read_exact(&mut message).await?;
+            }
+            Err(DeviceError::msg(format!(
+                "Local sdb server refused '{request}': {}",
+                String::from_utf8_lossy(&message)
+            )))
+        }
+        other => Err(DeviceError::msg(format!(
+            "Unexpected local sdb server reply: {}",
+            String::from_utf8_lossy(other)
+        ))),
     }
 }
 
@@ -1120,6 +1277,16 @@ async fn forward_port(
 
 async fn proxy_one(mut local: TcpStream, host: &str, remote_port: u16) -> Result<()> {
     let mut sdb = SdbConnection::connect(host, DEFAULT_SDB_PORT).await?;
+    if sdb.via_server.is_some() {
+        sdb.server_service(&format!("tcp:{remote_port}")).await?;
+        let (mut local_read, mut local_write) = local.split();
+        let (mut tv_read, mut tv_write) = sdb.stream.split();
+        let _ = tokio::join!(
+            tokio::io::copy(&mut local_read, &mut tv_write),
+            tokio::io::copy(&mut tv_read, &mut local_write)
+        );
+        return Ok(());
+    }
     sdb.open_stream(&format!("tcp:{remote_port}")).await?;
     let (local_id, remote_id) = (sdb.local_id, sdb.remote_id);
     let (mut local_read, mut local_write) = local.split();
@@ -1510,5 +1677,33 @@ mod tests {
         // Auth token signature verifies as RSA PKCS#1 v1.5 / SHA-1.
         let signature = sign_auth_token(&key, b"token-token-token-20").expect("sign");
         assert_eq!(signature.len(), 256);
+    }
+
+    #[tokio::test]
+    async fn server_request_okay_and_fail() {
+        // Fake sdb smart-socket server reproducing the live protocol.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for reply in [&b"OKAY"[..], b"FAIL0004nope"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut len = [0u8; 4];
+                sock.read_exact(&mut len).await.unwrap();
+                let n = usize::from_str_radix(&String::from_utf8_lossy(&len), 16).unwrap();
+                let mut req = vec![0u8; n];
+                sock.read_exact(&mut req).await.unwrap();
+                assert!(String::from_utf8_lossy(&req).starts_with("host:transport:"));
+                sock.write_all(reply).await.unwrap();
+            }
+        });
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        server_request(&mut stream, "host:transport:192.168.93.56:26101")
+            .await
+            .unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let err = server_request(&mut stream, "host:transport:x")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("nope"));
     }
 }
