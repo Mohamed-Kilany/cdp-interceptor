@@ -1,5 +1,23 @@
 # CDPInterceptor — build progress
 
+## v0.6.2 — legacy breakpoints + bench verification (2026-12-28)
+- Bench on LG 2022 (v0.6.1): connect saved device, traffic, login-codes rule
+  intercepted in legacy mode (seen 2, intercepted 1 after arming, malformed
+  JSON delivered), scenario off restored real 200 JSON, HAR exported
+  (9.3 MB, C:\MohsenWorkspace\bench-2026-12-28.har).
+- Bug found: global breakpoint armed legacy "*" patterns but
+  handle_legacy_intercepted never held requests — nothing paused in legacy
+  mode. Fixed: global + per-rule breakpoints pause in legacy too
+  (continue/fail/fulfill, watchdog auto-continue), simulator regression
+  test legacy_global_breakpoint_pauses_and_continues. 112/112 tests.
+- v0.6.2 deployed to Kilany's PC, breakpoint pause/edit-header/continue
+  verified on LG 2022. LG 2023 (192.168.93.35) reachable but needs the
+  Developer Mode passphrase first time (key not yet cached) — stopped
+  there, Kilany to enter it once. LG 2024 + Samsung x2: no saved
+  devices/IPs known; need IPs/models from Kilany.
+- Final state: disconnected, mode none, paused 0, rule enabled, scenarios off.
+
+
 ## v0.6.1 — Charles Structure | Sequence switch (2026-12-28)
 - Exclusive modes like Charles: Structure tree OR Sequence stream, never both; inspector takes the remaining room.
 - Structure: host -> segment -> path -> request leaves with counts; selecting a leaf fills inspector.

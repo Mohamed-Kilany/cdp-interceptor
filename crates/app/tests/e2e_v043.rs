@@ -222,3 +222,50 @@ fn hidden_attribute_beats_component_display_rules() {
     assert!(html.contains(r#"id="demo-banner" role="alert" hidden"#));
     assert!(html.contains(r#"id="paused-alert" role="alert" hidden"#));
 }
+
+#[tokio::test]
+async fn legacy_global_breakpoint_pauses_and_continues() {
+    // Regression from the LG 2022 bench 2026-12-28: in legacy mode the
+    // global breakpoint armed "*" patterns but handle_legacy_intercepted
+    // never held requests, so nothing ever paused on the TV.
+    let sim = Simulator::start(SimulatorConfig {
+        flavour: "webos".into(),
+        legacy_only: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let engine = Engine::new(RuleSet::default());
+    let handle = connect(&sim.ws_url(), engine.clone()).await.unwrap();
+    *engine.breakpoints.write().unwrap() = Breakpoints {
+        request: true,
+        response: false,
+    };
+    handle.refresh_patterns().await;
+    sim.run_call("GET", "https://api.example.com/api/catalog", None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let paused = loop {
+        let paused = engine.paused_list();
+        if !paused.is_empty() {
+            break paused;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "legacy request never paused"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(paused[0].url.contains("/api/catalog"));
+    assert!(sim.outcomes().is_empty(), "call must be held");
+    assert!(engine.resolve_paused(
+        &paused[0].id,
+        Resolution {
+            action: "continue".into(),
+            ..Default::default()
+        },
+    ));
+    let outcomes = sim.wait_for_outcomes(1, Duration::from_secs(10)).await;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].status, Some(200));
+    handle.disconnect().await;
+}

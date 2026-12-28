@@ -3475,6 +3475,58 @@ fn transform_legacy_response(
     }
 }
 
+/// Hold a legacy-intercepted request at a manual breakpoint until the GUI
+/// resolves it (watchdog auto-continues, exactly like Fetch mode).
+async fn legacy_manual_resolution(
+    engine: &Arc<Engine>,
+    interception_id: &str,
+    stage: &str,
+    view: &RequestView,
+    status: Option<u16>,
+    response_headers: &BTreeMap<String, String>,
+    rule_name: Option<String>,
+) -> Resolution {
+    let (tx, rx) = oneshot::channel::<Resolution>();
+    let info = PausedInfo {
+        id: interception_id.to_owned(),
+        stage: stage.to_owned(),
+        method: view.method.clone(),
+        url: view.url.clone(),
+        headers: if stage == "response" {
+            redact_headers(response_headers)
+        } else {
+            redact_headers(&view.headers)
+        },
+        body: view.body.as_deref().map(truncate),
+        status,
+        rule_name,
+    };
+    engine.paused.lock().expect("paused lock").insert(
+        interception_id.to_owned(),
+        PausedHandle {
+            info,
+            resolve_tx: Some(tx),
+        },
+    );
+    engine.notify();
+    let resolution = match tokio::time::timeout(engine.watchdog, rx).await {
+        Ok(Ok(resolution)) => resolution,
+        _ => {
+            engine
+                .paused
+                .lock()
+                .expect("paused lock")
+                .remove(interception_id);
+            Resolution {
+                action: "continue".into(),
+                ..Default::default()
+            }
+        }
+    };
+    engine.notify();
+    resolution
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_legacy_intercepted(
     client: Arc<CdpClient>,
@@ -3637,6 +3689,88 @@ async fn handle_legacy_intercepted(
             }
         }
     };
+
+    // Manual breakpoints must work in legacy mode too (found on the LG
+    // 2022 bench 2026-12-28: global breakpoint armed legacy patterns but
+    // requests were never held). Pause, then fall through to the rule
+    // action on continue; fail/fulfill resolve here.
+    let stage = if is_response { "response" } else { "request" };
+    let breakpoints = *engine.breakpoints.read().expect("breakpoints lock");
+    let global_manual = (stage == "request" && breakpoints.request)
+        || (stage == "response" && breakpoints.response);
+    let rule_manual = rule
+        .as_ref()
+        .map(|r| r.mode.breaks_at(stage) && engine.claim_break(r))
+        .unwrap_or(false);
+    if global_manual || rule_manual {
+        let resolution = legacy_manual_resolution(
+            &engine,
+            &interception_id,
+            stage,
+            &view,
+            response_status,
+            &response_headers,
+            rule.as_ref().map(|r| r.name.clone()),
+        )
+        .await;
+        match resolution.action.as_str() {
+            "fail" => {
+                let _ = client
+                    .call(
+                        "Network.continueInterceptedRequest",
+                        json!({"interceptionId": interception_id, "errorReason": "Aborted"}),
+                    )
+                    .await;
+                engine.update_traffic(traffic_id, |entry| {
+                    entry.action_taken = Some("failed at breakpoint (legacy)".into());
+                });
+                return;
+            }
+            "fulfill" => {
+                let status = resolution.status.unwrap_or(200);
+                let body = resolution.body.clone().unwrap_or_default();
+                let raw = raw_response(status, &resolution.headers, &body);
+                let _ = client
+                    .call(
+                        "Network.continueInterceptedRequest",
+                        json!({"interceptionId": interception_id, "rawResponse": BASE64.encode(raw.as_bytes())}),
+                    )
+                    .await;
+                engine.update_traffic(traffic_id, |entry| {
+                    entry.status = Some(status);
+                    entry.response_body = Some(truncate(&body));
+                    entry.action_taken = Some("fulfilled at breakpoint (legacy)".into());
+                });
+                return;
+            }
+            _ => {
+                if rule.is_none() {
+                    let mut out = json!({"interceptionId": interception_id});
+                    if !resolution.headers.is_empty() {
+                        out["headers"] = json!(resolution.headers);
+                    }
+                    if let Some(url) = &resolution.url {
+                        out["url"] = json!(url);
+                    }
+                    if let Some(method) = &resolution.method {
+                        out["method"] = json!(method);
+                    }
+                    if let Some(body) = &resolution.body {
+                        out["postData"] = json!(body);
+                    }
+                    let _ = client.call("Network.continueInterceptedRequest", out).await;
+                    engine.update_traffic(traffic_id, |entry| {
+                        entry.action_taken = Some("continued at breakpoint (legacy)".into());
+                        if is_response {
+                            entry.status = response_status;
+                        }
+                    });
+                    return;
+                }
+                // Rule present: fall through and apply its action.
+            }
+        }
+    }
 
     let mut params_out = json!({"interceptionId": interception_id});
     let Some(rule) = rule else {
