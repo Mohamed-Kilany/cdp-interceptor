@@ -11,6 +11,9 @@
 # a SHA256 checksum is generated, and everything is uploaded to the
 # GitHub Release for the tag. No Node.js / ares / Tizen Studio needed
 # at build or run time.
+#
+# Release archives are unsigned; SHA256 checksums are published
+# next to each archive for verification.
 
 name: Release
 
@@ -21,9 +24,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create (e.g. v0.3.0)"
-        required: true
-        default: "v0.3.0"
+        description: "Release tag to create (blank = v<version> from Cargo.toml)"
+        required: false
+        default: ""
 
 # Needed to create/upload the GitHub Release.
 permissions:
@@ -39,8 +42,51 @@ env:
   BIN_NAME: cdp-interceptor
 
 jobs:
+  # Resolve the release tag once, so it never goes stale:
+  #   tag push        -> the pushed tag (github.ref_name)
+  #   manual + input  -> the typed tag
+  #   manual, blank   -> v<workspace version from Cargo.toml>
+  resolve:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Derive tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "push" ]; then
+            tag="${REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            tag="${INPUT_TAG}"
+          else
+            version="$(awk '
+              /^\[workspace\.package\]/ { in_pkg = 1; next }
+              /^\[/ { in_pkg = 0 }
+              in_pkg && /^version[[:space:]]*=/ {
+                gsub(/["[:space:]]/, "", $3); print $3; exit
+              }' Cargo.toml)"
+            if [ -z "${version}" ]; then
+              echo "::error::Could not read workspace version from Cargo.toml"
+              exit 1
+            fi
+            tag="v${version}"
+          fi
+          echo "Release tag: ${tag}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
   build:
     name: Build ${{ matrix.target }}
+    needs: resolve
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -83,7 +129,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
 
@@ -131,17 +177,23 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     steps:
       - name: Download all build artefacts
         uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          path: artifacts
 
-      - name: List release assets
-        run: ls -la dist
+      - name: Assemble release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for d in artifacts/cdp-interceptor-*-unknown-linux-gnu artifacts/cdp-interceptor-*-apple-darwin artifacts/cdp-interceptor-x86_64-pc-windows-msvc; do
+            [ -d "$d" ] && cp "$d"/* dist/
+          done
+          ls -la dist
 
       # Creates the release for the tag (or updates it if it exists)
       # and attaches archives + checksum files. Release notes are
@@ -149,10 +201,10 @@ jobs:
       - name: Create GitHub Release with assets
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: CDPInterceptor ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          name: CDPInterceptor ${{ needs.resolve.outputs.tag }}
           draft: false
-          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
+          prerelease: ${{ contains(needs.resolve.outputs.tag, '-') }}
           generate_release_notes: true
           files: |
             dist/*.tar.gz

@@ -13,8 +13,9 @@ pub use rules::{
     RequestView, Rule, RuleMode, RuleSet, Scenario, StatusPreset,
 };
 pub use session::{
-    connect, fetch_remote, Breakpoints, Capabilities, ConsoleLog, Engine, PausedInfo, Resolution,
-    RuleStats, SessionError, SessionHandle, TrafficEntry, WebSocketFrame,
+    connect, fetch_remote, parse_chrome_major, Breakpoints, Capabilities, ConsoleLog, Engine,
+    InterceptionDiagnostics, PausedInfo, Resolution, RuleStats, SessionError, SessionHandle,
+    TrafficEntry, WebSocketFrame,
 };
 pub use template::{render_template, TemplateContext};
 pub use tools::{

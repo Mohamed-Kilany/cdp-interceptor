@@ -1,6 +1,6 @@
 # CI for CDPInterceptor.
 #
-# On every push and pull request:
+# On pull requests (opened, updated, reopened) and manual dispatch:
 #   1. `check`  — rustfmt, clippy (-D warnings) and the full test suite
 #                 (including simulator E2E) on Ubuntu.
 #   2. `build`  — a plain build on Ubuntu / macOS / Windows so platform
@@ -11,9 +11,9 @@
 name: CI
 
 on:
-  push:
-    branches: [main, master]
   pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 # Cancel superseded runs on the same ref to save CI minutes.

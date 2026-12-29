@@ -2,17 +2,19 @@
 //!
 //! One self-contained executable. Serves the GUI on 127.0.0.1 with a per-run
 //! token; no account, no cloud, no telemetry.
+#![recursion_limit = "256"]
 
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        DefaultBodyLimit, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+mod mcp;
 mod servlet;
 
 use cdp_interceptor_core::{
@@ -22,7 +24,10 @@ use cdp_interceptor_core::{
     Capabilities, Engine, FlowFilter, RequestView, Resolution, Rule, RuleSet, SessionFile,
     SessionHandle, TemplateContext, ToolSettings, TrafficEntry,
 };
-use cdp_interceptor_device::{browser, connect_chromium, tizen, webos, ConnectedDevice, Target};
+use cdp_interceptor_device::{
+    browser, connect_chromium, package, store, tizen, tizen_sign, webos, ConnectedDevice, Progress,
+    Target,
+};
 use cdp_interceptor_simulator::{Simulator, SimulatorConfig};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
@@ -44,8 +49,17 @@ const APP_JS: &str = include_str!("../assets/app.js");
     about = "Pause, edit, mock and fail backend responses over CDP — no proxy CA required"
 )]
 struct Cli {
+    /// Enable the built-in simulator (test/demo only; hidden otherwise).
+    /// Equivalent to CDP_INTERCEPTOR_SIMULATOR=1.
+    #[arg(long, global = true)]
+    simulator: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+fn simulator_enabled(flag: bool) -> bool {
+    flag || std::env::var("CDP_INTERCEPTOR_SIMULATOR")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 #[derive(Subcommand)]
@@ -53,20 +67,61 @@ enum Command {
     /// Start the GUI (default).
     Serve {
         /// Port on 127.0.0.1 (0 picks a free port).
-        #[arg(long, default_value_t = 7317)]
+        #[arg(long, default_value_t = 60000)]
         port: u16,
         /// Do not open the browser automatically.
         #[arg(long)]
         no_open: bool,
     },
+    /// Connect to a TV (optionally installing a package), then serve the GUI.
+    Connect {
+        /// TV IP address / host (not needed with --device).
+        #[arg(long)]
+        host: Option<String>,
+        /// webos or tizen (inferred from --device/--package when omitted).
+        #[arg(long)]
+        platform: Option<String>,
+        /// webOS Developer Mode passphrase.
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// .ipk (webOS) or .wgt (Tizen) package to sign/install/launch.
+        #[arg(long)]
+        package: Option<PathBuf>,
+        /// Installed app id to launch instead of a package.
+        #[arg(long)]
+        app_id: Option<String>,
+        /// Saved device name or id (see `devices`).
+        #[arg(long)]
+        device: Option<String>,
+        /// Name to save this TV under.
+        #[arg(long)]
+        name: Option<String>,
+        /// Tizen signing profile name (see GUI Settings).
+        #[arg(long)]
+        tizen_profile: Option<String>,
+        /// Do not save/update the saved-device entry.
+        #[arg(long)]
+        no_save: bool,
+        /// Always (re)install the provided package, even if the same
+        /// version is already on the TV.
+        #[arg(long)]
+        force_reinstall: bool,
+        /// GUI port on 127.0.0.1 (0 picks a free port).
+        #[arg(long, default_value_t = 60000)]
+        port: u16,
+        /// Do not open the browser automatically.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// List saved devices (passphrases are never printed).
+    Devices,
+    /// Inspect a .ipk/.wgt package and print its app id/title/version.
+    InspectPackage { path: PathBuf },
     /// Run without the GUI, for automation and CI.
     Headless {
         /// CDP WebSocket URL of the target.
         #[arg(long)]
         cdp_url: Option<String>,
-        /// Use the built-in simulated TV instead of a real target.
-        #[arg(long)]
-        simulator: bool,
         /// Rules/scenarios JSON file.
         #[arg(long)]
         rules: Option<PathBuf>,
@@ -76,6 +131,16 @@ enum Command {
     },
     /// Validate a rules/scenarios JSON file.
     Validate { file: PathBuf },
+    /// MCP server over stdio for AI agents (JSON-RPC 2.0).
+    /// Talks to the running GUI server via session.json; see docs/mcp.md.
+    Mcp {
+        /// Also start the GUI server in-process (quietly) if needed.
+        #[arg(long)]
+        start: bool,
+        /// GUI port when --start is used (0 picks a free port).
+        #[arg(long, default_value_t = 60000)]
+        port: u16,
+    },
 }
 
 struct ActiveConnection {
@@ -88,6 +153,13 @@ struct ActiveConnection {
     browser_endpoint: Option<(String, u16)>,
 }
 
+#[derive(Clone)]
+struct ProgressState {
+    stage: String,
+    message: String,
+    active: bool,
+}
+
 struct AppState {
     engine: Arc<Engine>,
     connection: Mutex<Option<ActiveConnection>>,
@@ -95,6 +167,102 @@ struct AppState {
     servlet: Mutex<Option<ServletHandle>>,
     token: String,
     status_message: std::sync::Mutex<Option<String>>,
+    simulator_enabled: bool,
+    progress: std::sync::Mutex<ProgressState>,
+    print_progress: bool,
+    devices_cache: std::sync::Mutex<Option<Vec<Value>>>,
+}
+
+impl AppState {
+    fn set_progress(&self, stage: &str, message: &str, active: bool) {
+        *self.progress.lock().expect("progress lock") = ProgressState {
+            stage: stage.to_owned(),
+            message: message.to_owned(),
+            active,
+        };
+        if self.print_progress {
+            println!("[{stage}] {message}");
+        }
+        self.engine.notify();
+    }
+
+    fn progress_callback(self: &Arc<Self>) -> Progress {
+        let state = self.clone();
+        Arc::new(move |stage: &str, message: &str| {
+            state.set_progress(stage, message, true);
+        })
+    }
+
+    fn invalidate_devices(&self) {
+        *self.devices_cache.lock().expect("devices cache lock") = None;
+    }
+
+    fn redacted_devices(&self) -> Vec<Value> {
+        if let Some(cached) = self
+            .devices_cache
+            .lock()
+            .expect("devices cache lock")
+            .clone()
+        {
+            return cached;
+        }
+        let devices: Vec<Value> = load_store().devices.iter().map(redacted_device).collect();
+        *self.devices_cache.lock().expect("devices cache lock") = Some(devices.clone());
+        devices
+    }
+}
+
+fn redacted_device(d: &store::DeviceProfile) -> Value {
+    json!({
+        "id": d.id,
+        "name": d.name,
+        "platform": d.platform,
+        "host": d.host,
+        "has_passphrase": d.passphrase.as_deref().is_some_and(|p| !p.is_empty()),
+        "app_id": d.app_id,
+        "tizen_duid": d.tizen_duid,
+        "tizen_profile": d.tizen_profile,
+        "last_used_unix": d.last_used_unix,
+    })
+}
+
+/// Best-effort store load for read paths (state, connect): a corrupt or
+/// unreadable devices file must never take the GUI down.
+fn load_store() -> store::Store {
+    store::Store::load().unwrap_or_default()
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn platform_name(p: &package::Platform) -> &'static str {
+    match p {
+        package::Platform::WebOs => "webos",
+        package::Platform::Tizen => "tizen",
+    }
+}
+
+fn package_json(info: &package::PackageInfo) -> Value {
+    json!({
+        "platform": platform_name(&info.platform),
+        "app_id": info.app_id,
+        "package_id": info.package_id,
+        "title": info.title,
+        "version": info.version,
+        "file_name": info.file_name,
+    })
+}
+
+fn decode_base64(data: &str, what: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let cleaned: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|e| format!("{what} was not valid base64: {e}"))
 }
 
 impl AppState {
@@ -105,10 +273,26 @@ impl AppState {
     ) -> Value {
         let rules = self.engine.rules.read().expect("rules lock").clone();
         let traffic = self.engine.traffic.lock().expect("traffic lock").clone();
+        let interception = self.engine.diagnostics();
         json!({
+            // v0.6.4: a handle whose CDP socket died is disconnected, not
+            // connected — the Samsung bench showed "connected / live"
+            // while capture had silently stopped. `closed` lets the GUI
+            // say "connection closed — reconnect" instead of a plain
+            // never-connected state.
             "connection": match connection {
+                Some(c) if c.handle.is_closed() => json!({
+                    "status": "disconnected",
+                    "closed": true,
+                    "platform": c.platform,
+                    "label": c.label,
+                    "target_label": self.engine.target_label.read().expect("label lock").clone(),
+                    "message": interception.connection_note.clone()
+                        .or_else(|| self.status_message.lock().expect("msg lock").clone()),
+                }),
                 Some(c) => json!({
                     "status": "connected",
+                    "closed": false,
                     "platform": c.platform,
                     "label": c.label,
                     "target_label": self.engine.target_label.read().expect("label lock").clone(),
@@ -116,6 +300,7 @@ impl AppState {
                 }),
                 None => json!({
                     "status": "disconnected",
+                    "closed": false,
                     "platform": null,
                     "label": null,
                     "message": self.status_message.lock().expect("msg lock").clone(),
@@ -123,12 +308,17 @@ impl AppState {
             },
             "capabilities": match connection {
                 Some(c) => json!({
-                    "fetch": c.capabilities.fetch,
-                    "legacy_network": c.capabilities.legacy_network,
+                    "fetch": c.capabilities.fetch && !interception.legacy,
+                    "legacy_network": c.capabilities.legacy_network || interception.legacy,
                     "browser_version": c.capabilities.browser_version,
+                    "chrome_major": c.capabilities.chrome_major,
+                    "user_agent": c.capabilities.user_agent,
                 }),
-                None => json!({"fetch": false, "legacy_network": false, "browser_version": null}),
+                None => json!({"fetch": false, "legacy_network": false, "browser_version": null, "chrome_major": null, "user_agent": null}),
             },
+            // v0.4.4 interception diagnostics: active mode, verified,
+            // patterns, refresh error, event counts, fallback reason.
+            "interception": interception,
             "targets": match connection {
                 Some(c) => serde_json::to_value(&c.targets).unwrap_or(json!([])),
                 None => json!([]),
@@ -147,6 +337,14 @@ impl AppState {
             "structure": structure_groups(&traffic),
             "filter_help": flow_filter_help(),
             "throttle_presets": throttle_presets(),
+            "devices": self.redacted_devices(),
+            "progress": {
+                "stage": self.progress.lock().expect("progress lock").stage,
+                "message": self.progress.lock().expect("progress lock").message,
+                "active": self.progress.lock().expect("progress lock").active,
+            },
+            "working_dir": store::working_dir().display().to_string(),
+            "simulator_enabled": self.simulator_enabled,
         })
     }
 }
@@ -185,7 +383,7 @@ fn servlet_status_json(state: &AppState, servlet: &Option<ServletHandle>) -> Val
         None => json!({
             "running": false,
             "lan": false,
-            "port": 7318,
+            "port": 60001,
             "token_required": false,
             "urls": [],
             "routes": routes,
@@ -194,7 +392,18 @@ fn servlet_status_json(state: &AppState, servlet: &Option<ServletHandle>) -> Val
     }
 }
 
-fn rules_file() -> Option<PathBuf> {
+/// Rules live in the working directory (`~/.cdp-interceptor`, or
+/// `CDP_INTERCEPTOR_HOME`) beside `devices.json`, so every launch that
+/// shares the tool store sees the same rules. Before v0.5.2 they were
+/// kept in the OS config directory (`%APPDATA%` / `~/.config`), which
+/// is per Windows account: a server started under one account saved
+/// rules another account's launch could not see.
+fn rules_file() -> PathBuf {
+    store::working_dir().join("rules.json")
+}
+
+/// Pre-v0.5.2 location, read once for migration.
+fn legacy_rules_file() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -203,10 +412,38 @@ fn rules_file() -> Option<PathBuf> {
 }
 
 fn load_rules() -> RuleSet {
-    if let Some(path) = rules_file() {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(set) = serde_json::from_str::<RuleSet>(&text) {
-                return set;
+    load_rules_from(&rules_file(), legacy_rules_file().as_deref())
+}
+
+fn load_rules_from(path: &std::path::Path, legacy: Option<&std::path::Path>) -> RuleSet {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<RuleSet>(&text) {
+            Ok(set) => return set,
+            Err(e) => {
+                // Never silently discard a rules file we cannot parse:
+                // keep it aside so the next save cannot overwrite it.
+                let backup = path.with_extension(format!("json.corrupt-{}", now_unix()));
+                eprintln!(
+                    "Saved rules '{}' are not valid JSON ({e}); keeping a copy at '{}' and starting from the built-in rules.",
+                    path.display(),
+                    backup.display()
+                );
+                let _ = std::fs::rename(path, &backup);
+            }
+        },
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("Could not read saved rules '{}': {e}", path.display());
+        }
+        Err(_) => {}
+    }
+    // One-time migration from the pre-v0.5.2 OS-config location.
+    if let Some(legacy) = legacy {
+        if legacy != path {
+            if let Ok(text) = std::fs::read_to_string(legacy) {
+                if let Ok(set) = serde_json::from_str::<RuleSet>(&text) {
+                    save_rules_to(path, &set);
+                    return set;
+                }
             }
         }
     }
@@ -214,13 +451,33 @@ fn load_rules() -> RuleSet {
 }
 
 fn save_rules(set: &RuleSet) {
-    if let Some(path) = rules_file() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    save_rules_to(&rules_file(), set);
+}
+
+/// Atomic save (temp file + rename) so a crash mid-write cannot
+/// truncate the only copy of the user's rules.
+fn save_rules_to(path: &std::path::Path, set: &RuleSet) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(parent) {
+        eprintln!(
+            "Could not create working directory '{}': {e}",
+            parent.display()
+        );
+        return;
+    }
+    let text = match serde_json::to_string_pretty(set) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("Could not serialise rules: {e}");
+            return;
         }
-        if let Ok(text) = serde_json::to_string_pretty(set) {
-            let _ = std::fs::write(path, text);
-        }
+    };
+    let tmp = parent.join(format!(".rules.json.tmp-{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("Could not save rules to '{}': {e}", path.display());
     }
 }
 
@@ -250,10 +507,27 @@ fn authorized(state: &AppState, headers: &HeaderMap, query: &HashMap<String, Str
 }
 
 fn unauthorized() -> Response {
-    (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "message": "Missing or wrong token. Open the GUI from the link printed when CDPInterceptor started."}))).into_response()
+    error_response(StatusCode::UNAUTHORIZED, "unauthorized", "Missing or wrong token. Read the token from session.json in the working directory, or open the GUI from the link printed when CDPInterceptor started.")
 }
 
-#[derive(Deserialize, Default)]
+/// Structured API error: stable machine-readable `error` code plus a
+/// human `message`. Agents should branch on `error`/status, not prose.
+fn error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({"ok": false, "error": code, "message": message.into()})),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
+struct PackagePayload {
+    file_name: String,
+    data_base64: String,
+}
+
+#[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 struct ConnectRequest {
     platform: String,
@@ -261,6 +535,13 @@ struct ConnectRequest {
     passphrase: String,
     app_id: String,
     cdp_url: String,
+    device_id: Option<String>,
+    package: Option<PackagePayload>,
+    save_device: Option<bool>,
+    #[serde(default)]
+    force_reinstall: bool,
+    device_name: Option<String>,
+    tizen_profile: Option<String>,
     #[serde(default)]
     browser_id: String,
     #[serde(default)]
@@ -286,6 +567,423 @@ async fn api_state(
     Json(state.state_json(&connection, &servlet)).into_response()
 }
 
+/// Resolve saved-device fields into a connect request. Returns the saved
+/// profile (if any) so callers can preserve its passphrase/duid on save.
+fn resolve_saved_device(req: &mut ConnectRequest) -> Result<Option<store::DeviceProfile>, String> {
+    let Some(device_id) = req
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let store = load_store();
+    let saved = store
+        .get(device_id)
+        .cloned()
+        .ok_or_else(|| format!("Saved device '{device_id}' was not found."))?;
+    if req.platform.trim().is_empty() {
+        req.platform = saved.platform.clone();
+    }
+    if req.host.trim().is_empty() {
+        req.host = saved.host.clone();
+    }
+    if req.passphrase.trim().is_empty() {
+        if let Some(pass) = &saved.passphrase {
+            req.passphrase = pass.clone();
+        }
+    }
+    if req.app_id.trim().is_empty() {
+        if let Some(app_id) = &saved.app_id {
+            req.app_id = app_id.clone();
+        }
+    }
+    if req
+        .tizen_profile
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        req.tizen_profile = saved.tizen_profile.clone();
+    }
+    if req
+        .device_name
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        req.device_name = Some(saved.name.clone());
+    }
+    Ok(Some(saved))
+}
+
+/// Persist/update the saved-device entry. Called *before* connecting (so
+/// the save checkbox is honoured even when the connect then fails) and
+/// again after success (to record DUID/last-used). Best-effort: a store
+/// failure never fails the connection itself.
+fn save_device_entry(
+    state: &AppState,
+    req: &ConnectRequest,
+    saved: &Option<store::DeviceProfile>,
+    platform: &str,
+    package_app_id: Option<&str>,
+    tizen_duid: Option<String>,
+) {
+    if req.save_device == Some(false) {
+        return;
+    }
+    if !matches!(platform, "webos" | "tizen" | "chromium") || req.host.trim().is_empty() {
+        return;
+    }
+    let mut store = load_store();
+    // Reuse the entry for the same TV instead of piling up duplicates.
+    let existing = saved.clone().or_else(|| {
+        store
+            .devices
+            .iter()
+            .find(|d| d.platform == platform && d.host == req.host.trim())
+            .cloned()
+    });
+    let name = req
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| existing.as_ref().map(|d| d.name.clone()))
+        .unwrap_or_else(|| {
+            format!(
+                "{} {}",
+                match platform {
+                    "webos" => "LG webOS TV",
+                    "tizen" => "Samsung Tizen TV",
+                    _ => "Chromium",
+                },
+                req.host.trim()
+            )
+        });
+    let profile = store::DeviceProfile {
+        id: existing.as_ref().map(|d| d.id.clone()).unwrap_or_default(),
+        name,
+        platform: platform.to_owned(),
+        host: req.host.trim().to_owned(),
+        passphrase: if req.passphrase.trim().is_empty() {
+            existing.as_ref().and_then(|d| d.passphrase.clone())
+        } else {
+            Some(req.passphrase.trim().to_owned())
+        },
+        app_id: package_app_id
+            .map(str::to_owned)
+            .or_else(|| {
+                let app_id = req.app_id.trim();
+                (!app_id.is_empty()).then(|| app_id.to_owned())
+            })
+            .or_else(|| existing.as_ref().and_then(|d| d.app_id.clone())),
+        tizen_duid: tizen_duid.or_else(|| existing.as_ref().and_then(|d| d.tizen_duid.clone())),
+        tizen_profile: req
+            .tizen_profile
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| existing.as_ref().and_then(|d| d.tizen_profile.clone())),
+        last_used_unix: Some(now_unix()),
+    };
+    let _ = store.upsert(profile);
+    let _ = store.save();
+    state.invalidate_devices();
+}
+
+/// Shared connect flow for the GUI API and the `connect` CLI subcommand.
+/// Reports live stages through `state.progress` (checking ->
+/// signing/installing -> launching -> connecting -> live).
+async fn perform_connect(state: &Arc<AppState>, mut req: ConnectRequest) -> Result<String, String> {
+    // Disconnect any previous session first.
+    {
+        let mut connection = state.connection.lock().await;
+        if let Some(old) = connection.take() {
+            old.handle.disconnect().await;
+        }
+    }
+    let result = perform_connect_inner(state, &mut req).await;
+    match &result {
+        Ok(label) => {
+            state.set_progress("live", &format!("Connected to {label}."), false);
+            *state.status_message.lock().expect("msg lock") =
+                Some(format!("Connected to {label}."));
+        }
+        Err(message) => {
+            state.set_progress("error", message, false);
+            *state.status_message.lock().expect("msg lock") = Some(message.clone());
+        }
+    }
+    state.engine.notify();
+    result
+}
+
+async fn perform_connect_inner(
+    state: &Arc<AppState>,
+    req: &mut ConnectRequest,
+) -> Result<String, String> {
+    state.set_progress("checking", "Checking the device details…", true);
+    let saved = resolve_saved_device(req)?;
+    let progress = state.progress_callback();
+    let mut package_app_id: Option<String> = None;
+    let mut tizen_duid: Option<String> = None;
+
+    // Decode + inspect a package up front so platform mismatches fail fast.
+    let package_bytes: Option<(String, Vec<u8>, package::PackageInfo)> = match &req.package {
+        Some(payload) if !payload.data_base64.trim().is_empty() => {
+            let bytes = decode_base64(&payload.data_base64, "The package")?;
+            let info = package::inspect_package_bytes(&payload.file_name, &bytes)
+                .map_err(|e| e.to_string())?;
+            let pkg_platform = platform_name(&info.platform);
+            if !req.platform.trim().is_empty() && req.platform.trim() != pkg_platform {
+                return Err(format!(
+                    "That package is for {} but the selected device is {}. Pick a matching TV or package.",
+                    if pkg_platform == "webos" { "LG webOS (.ipk)" } else { "Samsung Tizen (.wgt)" },
+                    req.platform.trim()
+                ));
+            }
+            req.platform = pkg_platform.to_owned();
+            package_app_id = Some(info.app_id.clone());
+            state.set_progress(
+                "checking",
+                &format!(
+                    "Package {} ({}) looks good.",
+                    info.title
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or(&info.app_id),
+                    info.app_id
+                ),
+                true,
+            );
+            Some((payload.file_name.clone(), bytes, info))
+        }
+        _ => None,
+    };
+
+    if req.platform.trim().is_empty() && !req.host.trim().is_empty() {
+        // Manual IP-only connect (e.g. CLI without --platform): assume webOS,
+        // the platform that needs the passphrase the caller supplied.
+        req.platform = "webos".to_owned();
+    }
+    // Honour the save checkbox up front: the device must be remembered
+    // even if the connection below fails.
+    {
+        let platform = req.platform.trim().to_owned();
+        save_device_entry(
+            state,
+            req,
+            &saved,
+            &platform,
+            package_app_id.as_deref(),
+            None,
+        );
+    }
+    let (device, platform): (ConnectedDevice, String) = match req.platform.trim() {
+        "simulator" => {
+            if !state.simulator_enabled {
+                return Err(
+                    "The simulator is disabled. Start CDPInterceptor with --simulator (or CDP_INTERCEPTOR_SIMULATOR=1) to enable it."
+                        .into(),
+                );
+            }
+            let sim = Simulator::start(SimulatorConfig::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            let port = sim.port;
+            *state.simulator.lock().await = Some(sim);
+            let mut device = connect_chromium("127.0.0.1", port)
+                .await
+                .map_err(|e| e.to_string())?;
+            device.label = "Built-in simulator (simulated webOS TV)".into();
+            (device, "simulator".to_owned())
+        }
+        "webos" => {
+            if req.host.trim().is_empty() {
+                return Err("Enter the TV's IP address (shown in the Developer Mode app).".into());
+            }
+            if req.passphrase.trim().is_empty()
+                && !cdp_interceptor_device::store::has_cached_webos_key(req.host.trim())
+            {
+                return Err("Enter the passphrase shown in the Developer Mode app (needed only the first time; afterwards the TV key is cached).".into());
+            }
+            let host = req.host.trim();
+            let pass = req.passphrase.trim();
+            let device = if let Some((file_name, bytes, _)) = &package_bytes {
+                state.set_progress("installing", "Installing the package on the TV…", true);
+                webos::connect_package(host, pass, file_name, bytes, req.force_reinstall, &progress)
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else if !req.app_id.trim().is_empty() {
+                state.set_progress("launching", "Launching the app on the TV…", true);
+                webos::connect_installed_app(host, pass, req.app_id.trim(), &progress)
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                state.set_progress("connecting", "Connecting to the TV…", true);
+                webos::connect_webos(host, pass)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            (device, "webos".to_owned())
+        }
+        "tizen" => {
+            if req.host.trim().is_empty() {
+                return Err("Enter the TV's IP address.".into());
+            }
+            let host = req.host.trim();
+            let device = if let Some((file_name, bytes, _)) = &package_bytes {
+                state.set_progress(
+                    "signing",
+                    "Signing and installing the package on the TV…",
+                    true,
+                );
+                let profile_name = req
+                    .tizen_profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (device, duid) = tizen::connect_package(
+                    host,
+                    file_name,
+                    bytes,
+                    profile_name,
+                    req.force_reinstall,
+                    &progress,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                tizen_duid = Some(duid);
+                device
+            } else if !req.app_id.trim().is_empty() {
+                state.set_progress("launching", "Launching the app on the TV…", true);
+                tizen::connect_installed_app(host, req.app_id.trim(), &progress)
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                state.set_progress("connecting", "Connecting to the TV…", true);
+                tizen::connect_tizen(host, None)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            (device, "tizen".to_owned())
+        }
+        "local-browser" => {
+            state.set_progress("connecting", "Connecting to the local browser…", true);
+            if !req.browser_id.trim().is_empty() || !req.browser_path.trim().is_empty() {
+                let device = browser::launch_browser(
+                    req.browser_id.trim(),
+                    Some(req.browser_path.trim()),
+                    req.start_url.trim(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                (device, "local-browser".to_owned())
+            } else {
+                let host = if req.host.trim().is_empty() {
+                    "127.0.0.1"
+                } else {
+                    req.host.trim()
+                };
+                let port = req.port.unwrap_or(9222);
+                let device = browser::attach_browser(host, port, Some(req.target_id.trim()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (device, "local-browser".to_owned())
+            }
+        }
+        "chromium" => {
+            state.set_progress("connecting", "Connecting to Chromium…", true);
+            if req.cdp_url.trim().starts_with("ws://") || req.cdp_url.trim().starts_with("wss://") {
+                let device = ConnectedDevice::new(
+                    req.cdp_url.trim().to_owned(),
+                    "Chromium (manual CDP URL)".into(),
+                    Vec::new(),
+                    (),
+                );
+                (device, "chromium".to_owned())
+            } else if req.cdp_url.trim().starts_with("http://") {
+                let authority = req
+                    .cdp_url
+                    .trim()
+                    .trim_start_matches("http://")
+                    .trim_end_matches('/');
+                let (host, port) = match authority.rsplit_once(':') {
+                    Some((h, p)) if p.parse::<u16>().is_ok() => {
+                        (h.to_owned(), p.parse::<u16>().unwrap())
+                    }
+                    _ => (authority.to_owned(), 9222),
+                };
+                let device = connect_chromium(&host, port)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (device, "chromium".to_owned())
+            } else {
+                let host = if req.host.trim().is_empty() {
+                    "127.0.0.1"
+                } else {
+                    req.host.trim()
+                };
+                let (host, port) = match host.rsplit_once(':') {
+                    Some((h, p)) if p.parse::<u16>().is_ok() => {
+                        (h.to_owned(), p.parse::<u16>().unwrap())
+                    }
+                    _ => (host.to_owned(), 9222),
+                };
+                let device = connect_chromium(&host, port)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (device, "chromium".to_owned())
+            }
+        }
+        "" => return Err("Choose a platform (webOS, Tizen or Chromium) first.".into()),
+        other => return Err(format!("Unknown platform '{other}'.")),
+    };
+
+    let label = device.label.clone();
+    let targets = device.targets.clone();
+    *state.engine.target_label.write().expect("label lock") = label.clone();
+    let browser_endpoint = if platform == "local-browser" || platform == "chromium" {
+        let host = if req.host.trim().is_empty() {
+            "127.0.0.1".to_owned()
+        } else {
+            req.host.trim().to_owned()
+        };
+        Some((host, req.port.unwrap_or(9222)))
+    } else {
+        None
+    };
+    state.set_progress("connecting", "Opening the debugging session…", true);
+    let handle = cdp_connect(&device.ws_url, state.engine.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let capabilities = handle.capabilities.clone();
+    let is_simulator = platform == "simulator";
+    *state.connection.lock().await = Some(ActiveConnection {
+        handle,
+        _device: device,
+        platform: platform.clone(),
+        label: label.clone(),
+        capabilities,
+        targets,
+        browser_endpoint,
+    });
+    save_device_entry(
+        state,
+        req,
+        &saved,
+        &platform,
+        package_app_id.as_deref(),
+        tizen_duid,
+    );
+    if is_simulator {
+        if let Some(sim) = state.simulator.lock().await.as_ref() {
+            sim.run_app_traffic();
+        }
+    }
+    Ok(label)
+}
+
 async fn api_connect(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -295,182 +993,292 @@ async fn api_connect(
     if !authorized(&state, &headers, &query) {
         return unauthorized();
     }
-    // Disconnect any previous session first.
-    {
-        let mut connection = state.connection.lock().await;
-        if let Some(old) = connection.take() {
-            old.handle.disconnect().await;
-        }
-    }
-    let result: Result<ActiveConnection, String> = async {
-        let (device, platform) = match req.platform.as_str() {
-            "simulator" => {
-                let sim = Simulator::start(SimulatorConfig::default())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let port = sim.port;
-                *state.simulator.lock().await = Some(sim);
-                let mut device = connect_chromium("127.0.0.1", port)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                device.label = "Built-in simulator (simulated webOS TV)".into();
-                (device, "simulator".to_owned())
-            }
-            "webos" => {
-                if req.host.trim().is_empty() {
-                    return Err(
-                        "Enter the TV's IP address (shown in the Developer Mode app).".into(),
-                    );
-                }
-                if req.passphrase.trim().is_empty() {
-                    return Err("Enter the passphrase shown in the Developer Mode app.".into());
-                }
-                let device = webos::connect_webos(req.host.trim(), req.passphrase.trim())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                (device, "webos".to_owned())
-            }
-            "tizen" => {
-                if req.host.trim().is_empty() {
-                    return Err("Enter the TV's IP address.".into());
-                }
-                let app_id = if req.app_id.trim().is_empty() {
-                    None
-                } else {
-                    Some(req.app_id.trim())
-                };
-                let device = tizen::connect_tizen(req.host.trim(), app_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                (device, "tizen".to_owned())
-            }
-            "local-browser" => {
-                if !req.browser_id.trim().is_empty() || !req.browser_path.trim().is_empty() {
-                    let device = browser::launch_browser(
-                        req.browser_id.trim(),
-                        Some(req.browser_path.trim()),
-                        req.start_url.trim(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    (device, "local-browser".to_owned())
-                } else {
-                    let host = if req.host.trim().is_empty() {
-                        "127.0.0.1"
-                    } else {
-                        req.host.trim()
-                    };
-                    let port = req.port.unwrap_or(9222);
-                    let device = browser::attach_browser(host, port, Some(req.target_id.trim()))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    (device, "local-browser".to_owned())
-                }
-            }
-            "chromium" => {
-                if req.cdp_url.trim().starts_with("ws://")
-                    || req.cdp_url.trim().starts_with("wss://")
-                {
-                    // Direct CDP WebSocket URL.
-                    let device = ConnectedDevice::new(
-                        req.cdp_url.trim().to_owned(),
-                        "Chromium (manual CDP URL)".into(),
-                        Vec::new(),
-                        (),
-                    );
-                    (device, "chromium".to_owned())
-                } else if req.cdp_url.trim().starts_with("http://") {
-                    // Discovery endpoint such as http://127.0.0.1:9222
-                    let authority = req
-                        .cdp_url
-                        .trim()
-                        .trim_start_matches("http://")
-                        .trim_end_matches('/');
-                    let (host, port) = match authority.rsplit_once(':') {
-                        Some((h, p)) if p.parse::<u16>().is_ok() => {
-                            (h.to_owned(), p.parse::<u16>().unwrap())
-                        }
-                        _ => (authority.to_owned(), 9222),
-                    };
-                    let device = connect_chromium(&host, port)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    (device, "chromium".to_owned())
-                } else {
-                    let host = if req.host.trim().is_empty() {
-                        "127.0.0.1"
-                    } else {
-                        req.host.trim()
-                    };
-                    let (host, port) = match host.rsplit_once(':') {
-                        Some((h, p)) if p.parse::<u16>().is_ok() => {
-                            (h.to_owned(), p.parse::<u16>().unwrap())
-                        }
-                        _ => (host.to_owned(), 9222),
-                    };
-                    let device = connect_chromium(&host, port)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    (device, "chromium".to_owned())
-                }
-            }
-            other => return Err(format!("Unknown platform '{other}'.")),
-        };
-        let label = device.label.clone();
-        let targets = device.targets.clone();
-        *state.engine.target_label.write().expect("label lock") = label.clone();
-        let browser_endpoint = if req.platform == "local-browser" || req.platform == "chromium" {
-            let host = if req.host.trim().is_empty() {
-                "127.0.0.1".to_owned()
-            } else {
-                req.host.trim().to_owned()
-            };
-            Some((host, req.port.unwrap_or(9222)))
-        } else {
-            None
-        };
-        let handle = cdp_connect(&device.ws_url, state.engine.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        let capabilities = handle.capabilities.clone();
-        Ok(ActiveConnection {
-            handle,
-            _device: device,
-            platform,
-            label,
-            capabilities,
-            targets,
-            browser_endpoint,
-        })
-    }
-    .await;
-
-    match result {
-        Ok(connection) => {
-            let label = connection.label.clone();
-            let is_simulator = connection.platform == "simulator";
-            *state.connection.lock().await = Some(connection);
-            *state.status_message.lock().expect("msg lock") =
-                Some(format!("Connected to {label}."));
-            state.engine.notify();
-            if is_simulator {
-                // Make the demo lively: the simulated app calls its backend.
-                if let Some(sim) = state.simulator.lock().await.as_ref() {
-                    sim.run_app_traffic();
-                }
-            }
+    match perform_connect(&state, req).await {
+        Ok(label) => {
             Json(json!({"ok": true, "message": format!("Connected to {label}.")})).into_response()
         }
-        Err(message) => {
-            *state.status_message.lock().expect("msg lock") = Some(message.clone());
-            state.engine.notify();
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "message": message})),
-            )
-                .into_response()
-        }
+        Err(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "message": message})),
+        )
+            .into_response(),
     }
+}
+
+// ------------------------------------------------- v0.4 devices/packages
+
+fn bad_request(message: String) -> Response {
+    error_response(StatusCode::BAD_REQUEST, "bad_request", message)
+}
+
+async fn api_devices_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    Json(json!({
+        "ok": true,
+        "devices": state.redacted_devices(),
+        "working_dir": store::working_dir().display().to_string(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DeviceUpsertRequest {
+    id: Option<String>,
+    name: String,
+    platform: String,
+    host: String,
+    passphrase: Option<String>,
+    app_id: Option<String>,
+    tizen_profile: Option<String>,
+}
+
+async fn api_devices_upsert(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<DeviceUpsertRequest>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let platform = req.platform.trim();
+    if !matches!(platform, "webos" | "tizen" | "chromium") {
+        return bad_request("Platform must be webos, tizen or chromium.".into());
+    }
+    if req.host.trim().is_empty() {
+        return bad_request("Enter the TV's IP address / host.".into());
+    }
+    let mut store = match store::Store::load() {
+        Ok(store) => store,
+        Err(e) => return bad_request(e.to_string()),
+    };
+    let existing = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|id| store.get(id).cloned());
+    let profile = store::DeviceProfile {
+        id: existing.as_ref().map(|d| d.id.clone()).unwrap_or_default(),
+        name: if req.name.trim().is_empty() {
+            existing
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| format!("{platform} {}", req.host.trim()))
+        } else {
+            req.name.trim().to_owned()
+        },
+        platform: platform.to_owned(),
+        host: req.host.trim().to_owned(),
+        // Empty passphrase on edit keeps the stored one.
+        passphrase: match req.passphrase.as_deref().map(str::trim) {
+            Some(pass) if !pass.is_empty() => Some(pass.to_owned()),
+            _ => existing.as_ref().and_then(|d| d.passphrase.clone()),
+        },
+        app_id: req
+            .app_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| existing.as_ref().and_then(|d| d.app_id.clone())),
+        tizen_duid: existing.as_ref().and_then(|d| d.tizen_duid.clone()),
+        tizen_profile: req
+            .tizen_profile
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| existing.as_ref().and_then(|d| d.tizen_profile.clone())),
+        last_used_unix: existing.as_ref().and_then(|d| d.last_used_unix),
+    };
+    let saved = store.upsert(profile);
+    let _ = store.save();
+    state.invalidate_devices();
+    state.engine.notify();
+    Json(json!({"ok": true, "device": redacted_device(&saved)})).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DeviceDeleteRequest {
+    id: String,
+}
+
+async fn api_devices_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<DeviceDeleteRequest>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let mut store = match store::Store::load() {
+        Ok(store) => store,
+        Err(e) => return bad_request(e.to_string()),
+    };
+    let deleted = store.delete(req.id.trim());
+    let _ = store.save();
+    state.invalidate_devices();
+    state.engine.notify();
+    Json(json!({"ok": true, "deleted": deleted})).into_response()
+}
+
+async fn api_package_inspect(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<PackagePayload>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let bytes = match decode_base64(&req.data_base64, "The package") {
+        Ok(bytes) => bytes,
+        Err(message) => return bad_request(message),
+    };
+    match package::inspect_package_bytes(&req.file_name, &bytes) {
+        Ok(info) => Json(json!({"ok": true, "package": package_json(&info)})).into_response(),
+        Err(e) => bad_request(e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AppsListRequest {
+    device_id: Option<String>,
+    platform: String,
+    host: String,
+    passphrase: String,
+}
+
+async fn api_apps_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<AppsListRequest>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let mut connect_req = ConnectRequest {
+        platform: req.platform,
+        host: req.host,
+        passphrase: req.passphrase,
+        device_id: req.device_id,
+        ..Default::default()
+    };
+    if let Err(message) = resolve_saved_device(&mut connect_req) {
+        return bad_request(message);
+    }
+    if connect_req.host.trim().is_empty() {
+        return bad_request("Enter the TV's IP address first.".into());
+    }
+    let host = connect_req.host.trim();
+    let apps = match connect_req.platform.trim() {
+        "webos" => {
+            if connect_req.passphrase.trim().is_empty() {
+                return bad_request("Enter the passphrase shown in the Developer Mode app.".into());
+            }
+            webos::list_installed_apps(host, connect_req.passphrase.trim()).await
+        }
+        "tizen" => tizen::list_installed_apps(host).await,
+        _ => return bad_request("Installed apps can be listed for webOS and Tizen TVs.".into()),
+    };
+    match apps {
+        Ok(apps) => Json(json!({
+            "ok": true,
+            "apps": apps.iter().map(|a| json!({
+                "id": a.id, "title": a.title, "version": a.version,
+            })).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => bad_request(e.to_string()),
+    }
+}
+
+async fn api_tizen_profiles_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    Json(json!({"ok": true, "profiles": tizen_sign::list_profiles()})).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TizenProfileImportRequest {
+    name: String,
+    author_p12_base64: String,
+    author_password: String,
+    distributor_p12_base64: String,
+    distributor_password: String,
+}
+
+async fn api_tizen_profiles_import(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<TizenProfileImportRequest>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    if req.name.trim().is_empty() {
+        return bad_request("Give the signing profile a name.".into());
+    }
+    let author = match decode_base64(&req.author_p12_base64, "The author certificate") {
+        Ok(bytes) => bytes,
+        Err(message) => return bad_request(message),
+    };
+    let distributor =
+        match decode_base64(&req.distributor_p12_base64, "The distributor certificate") {
+            Ok(bytes) => bytes,
+            Err(message) => return bad_request(message),
+        };
+    match tizen_sign::import_profile(
+        req.name.trim(),
+        &author,
+        &req.author_password,
+        &distributor,
+        &req.distributor_password,
+    ) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "message": format!("Signing profile '{}' imported.", req.name.trim()),
+            "profiles": tizen_sign::list_profiles(),
+        }))
+        .into_response(),
+        Err(e) => bad_request(e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TizenProfileDeleteRequest {
+    name: String,
+}
+
+async fn api_tizen_profiles_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<TizenProfileDeleteRequest>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let _ = tizen_sign::delete_profile(req.name.trim());
+    let profiles = tizen_sign::list_profiles();
+    let deleted = !profiles.iter().any(|p| p == req.name.trim());
+    Json(json!({"ok": true, "deleted": deleted, "profiles": profiles})).into_response()
 }
 
 async fn api_disconnect(
@@ -486,6 +1294,7 @@ async fn api_disconnect(
         old.handle.disconnect().await;
     }
     *state.status_message.lock().expect("msg lock") = Some("Disconnected.".into());
+    state.set_progress("", "", false);
     state.engine.notify();
     Json(json!({"ok": true})).into_response()
 }
@@ -538,8 +1347,15 @@ async fn api_scenario_toggle(
     }
     {
         let mut set = state.engine.rules.write().expect("rules lock");
-        if let Some(s) = set.scenarios.iter_mut().find(|s| s.id == req.id) {
-            s.enabled = req.enabled;
+        match set.scenarios.iter_mut().find(|s| s.id == req.id) {
+            Some(s) => s.enabled = req.enabled,
+            None => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "scenario_not_found",
+                    format!("No scenario with id '{}'.", req.id),
+                )
+            }
         }
         save_rules(&set);
     }
@@ -577,8 +1393,18 @@ async fn api_paused_resolve(
     if !authorized(&state, &headers, &query) {
         return unauthorized();
     }
-    let ok = state.engine.resolve_paused(&req.id, req.resolution);
-    Json(json!({"ok": ok})).into_response()
+    if state.engine.resolve_paused(&req.id, req.resolution) {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        error_response(
+            StatusCode::NOT_FOUND,
+            "paused_not_found",
+            format!(
+                "No paused request with id '{}' (already resolved or timed out).",
+                req.id
+            ),
+        )
+    }
 }
 
 async fn api_traffic_clear(
@@ -600,6 +1426,9 @@ async fn api_simulator_run(
 ) -> Response {
     if !authorized(&state, &headers, &query) {
         return unauthorized();
+    }
+    if !state.simulator_enabled {
+        return bad_request("The simulator is disabled. Start CDPInterceptor with --simulator (or CDP_INTERCEPTOR_SIMULATOR=1) to enable it.".into());
     }
     if let Some(sim) = state.simulator.lock().await.as_ref() {
         sim.run_app_traffic();
@@ -1653,6 +2482,330 @@ async fn api_viewers(
     .into_response()
 }
 
+// ------------------------------------------------- v0.6.5 agent API
+//
+// Additive, agent-facing surface on top of the GUI API: health,
+// OpenAPI discovery, paginated/filtered traffic, single-rule upsert.
+// Everything stays loopback + token (health excepted: it reveals only
+// version/connection status, so agents can probe liveness).
+
+async fn api_health(State(state): State<Arc<AppState>>) -> Response {
+    let connection = state.connection.lock().await;
+    let (status, platform, label) = match connection.as_ref() {
+        Some(c) if c.handle.is_closed() => (
+            "disconnected",
+            Some(c.platform.clone()),
+            Some(c.label.clone()),
+        ),
+        Some(c) => ("connected", Some(c.platform.clone()), Some(c.label.clone())),
+        None => ("disconnected", None, None),
+    };
+    Json(json!({
+        "ok": true,
+        "service": "cdp-interceptor",
+        "version": env!("CARGO_PKG_VERSION"),
+        "api_version": 1,
+        "connection": {"status": status, "platform": platform, "label": label},
+        "traffic_count": state.engine.traffic.lock().expect("traffic lock").len(),
+        "paused_count": state.engine.paused_list().len(),
+        "simulator_enabled": state.simulator_enabled,
+        "docs": "/api/openapi.json",
+    }))
+    .into_response()
+}
+
+fn openapi_json() -> Value {
+    let ok = json!({"description": "OK", "content": {"application/json": {"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}}});
+    let err = json!({"description": "Structured error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}});
+    let path = |summary: &str, body: Option<Value>| {
+        let mut op = json!({"summary": summary, "responses": {"200": ok.clone(), "400": err.clone(), "401": err.clone(), "404": err.clone()}});
+        if let Some(schema) = body {
+            op["requestBody"] =
+                json!({"required": true, "content": {"application/json": {"schema": schema}}});
+        }
+        op
+    };
+    let obj = json!({"type": "object"});
+    json!({
+        "openapi": "3.1.0",
+        "info": {"title": "CDPInterceptor local API", "version": env!("CARGO_PKG_VERSION"),
+            "description": "Loopback-only. Auth: X-Token header (or ?token= for WebSocket/downloads). Token discovery: session.json in the working directory (~/.cdp-interceptor), the GUI link printed at startup, or CDP_INTERCEPTOR_TOKEN env. Errors: {ok:false,error:<code>,message:<text>}. Full guide: docs/agent-api.md."},
+        "servers": [{"url": "http://127.0.0.1:60000"}],
+        "components": {"securitySchemes": {"token": {"type": "apiKey", "in": "header", "name": "X-Token"}},
+            "schemas": {"Error": {"type": "object", "properties": {"ok": {"type": "boolean"}, "error": {"type": "string"}, "message": {"type": "string"}}}}},
+        "security": [{"token": []}],
+        "paths": {
+            "/api/health": {"get": path("Liveness + version + connection status (no auth)", None)},
+            "/api/openapi.json": {"get": path("This document", None)},
+            "/api/state": {"get": path("Full snapshot: connection, capabilities, interception diagnostics, traffic (all, with bodies), rules, scenarios, breakpoints, paused, devices, progress. Large; prefer /api/traffic for polling.", None)},
+            "/api/traffic": {"get": path("Paginated/filtered traffic. Query: since_id, limit (default 100, max 1000), host, method, status, q (url substring), include_bodies=true.", None)},
+            "/api/traffic/{id}": {"get": path("One traffic entry by numeric id, with bodies.", None)},
+            "/api/events": {"get": path("WebSocket: pushes {type:state,state:<full snapshot>} on every change. Auth via ?token=.", None)},
+            "/api/connect": {"post": path("Connect: {platform: webos|tizen|chromium|local-browser|simulator, host, passphrase, app_id, device_id, package:{file_name,data_base64}, save_device, force_reinstall, device_name, tizen_profile, cdp_url}. Blocks until connected or failed; progress stages in /api/state.", Some(obj.clone()))},
+            "/api/disconnect": {"post": path("Disconnect current session.", Some(obj.clone()))},
+            "/api/devices": {"get": path("Saved devices (passphrases redacted).", None), "post": path("Upsert saved device.", Some(obj.clone()))},
+            "/api/devices/delete": {"post": path("Delete saved device {id}.", Some(obj.clone()))},
+            "/api/package/inspect": {"post": path("Inspect .ipk/.wgt {file_name,data_base64} -> app_id/title/version/platform.", Some(obj.clone()))},
+            "/api/apps/list": {"post": path("List installed apps {platform,host,...}.", Some(obj.clone()))},
+            "/api/tizen/profiles": {"get": path("List imported Tizen signing profiles (no secrets).", None)},
+            "/api/tizen/profiles/import": {"post": path("Import author+distributor .p12 profile (base64 + passwords; human step).", Some(obj.clone()))},
+            "/api/tizen/profiles/delete": {"post": path("Delete signing profile {name}.", Some(obj.clone()))},
+            "/api/rules": {"get": path("List rules + scenarios + rule_stats.", None), "post": path("Replace ALL rules {rules:[...]} (GUI semantics; prefer upsert).", Some(obj.clone()))},
+            "/api/rules/upsert": {"post": path("Create/update ONE rule {rule:{...}}; validates; returns rule + inactive_reason if scenario off.", Some(obj.clone()))},
+            "/api/rules/delete": {"post": path("Delete one rule {id}.", Some(obj.clone()))},
+            "/api/rules/test": {"post": path("Explain draft rule vs captured request.", Some(obj.clone()))},
+            "/api/rules/reset-counters": {"post": path("Reset hit/seen/intercepted counters.", Some(obj.clone()))},
+            "/api/scenarios/toggle": {"post": path("Toggle scenario {id,enabled}; 404 if unknown.", Some(obj.clone()))},
+            "/api/breakpoints": {"get": path("Current breakpoint settings.", None), "post": path("Set breakpoints {pause_request,pause_response,...}.", Some(obj.clone()))},
+            "/api/paused/resolve": {"post": path("Resolve paused request {id, kind: continue|fail|fulfill, ...}; 404 if gone.", Some(obj.clone()))},
+            "/api/traffic/clear": {"post": path("Clear captured traffic.", Some(obj.clone()))},
+            "/api/traffic/annotate": {"post": path("Mark/note a traffic entry.", Some(obj.clone()))},
+            "/api/export/har": {"get": path("Export traffic as HAR 1.2.", None)},
+            "/api/import/har": {"post": path("Import HAR as traffic.", Some(obj.clone()))},
+            "/api/export/rules": {"get": path("Export rules+scenarios JSON (schema: docs/rules.schema.json).", None)},
+            "/api/import/rules": {"post": path("Import rules+scenarios JSON (scripts forced off).", Some(obj.clone()))},
+            "/api/session/export": {"get": path("Export session (traffic+rules).", None)},
+            "/api/session/import": {"post": path("Import session.", Some(obj.clone()))},
+            "/api/replay": {"post": path("Replay a captured request.", Some(obj.clone()))},
+            "/api/compose": {"post": path("Compose/send a request.", Some(obj.clone()))},
+            "/api/filter/test": {"post": path("Test flow-filter expression against traffic.", Some(obj.clone()))},
+            "/api/regex/test": {"post": path("Test regex.", Some(obj.clone()))},
+            "/api/validate-schema": {"post": path("Validate JSON against schema.", Some(obj.clone()))},
+            "/api/viewers": {"post": path("Form/multipart/cookie/GraphQL/hex views of a traffic entry.", Some(obj.clone()))},
+            "/api/export/snippets": {"post": path("Export request as code snippets.", Some(obj.clone()))},
+            "/api/tools": {"post": path("Set tool settings (throttling etc.).", Some(obj.clone()))},
+            "/api/servlet": {"post": path("Start/stop mock API servlet.", Some(obj.clone()))},
+            "/api/browsers": {"get": path("Detected local browsers.", None)},
+            "/api/targets": {"get": path("CDP targets of connected browser.", None)},
+            "/api/browser/command": {"post": path("Browser control command.", Some(obj.clone()))},
+            "/api/simulator/run": {"post": path("Re-run simulator traffic (debug builds only).", Some(obj.clone()))}
+        }
+    })
+}
+
+async fn api_openapi(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    Json(openapi_json()).into_response()
+}
+
+fn traffic_summary(e: &TrafficEntry, include_bodies: bool) -> Value {
+    let mut v = json!({
+        "id": e.id, "started_at": e.started_at, "method": e.method, "url": e.url,
+        "host": e.host, "path": e.path, "status": e.status,
+        "resource_type": e.resource_type, "duration_ms": e.duration_ms,
+        "matched_rule": e.matched_rule, "action_taken": e.action_taken,
+        "stage_badges": e.stage_badges, "error": e.error,
+        "marked": e.marked, "note": e.note, "websocket": e.websocket,
+        "request_headers": e.request_headers, "response_headers": e.response_headers,
+        "has_request_body": e.request_body.is_some(),
+        "has_response_body": e.response_body.is_some(),
+    });
+    if include_bodies {
+        v["request_body"] = json!(e.request_body);
+        v["response_body"] = json!(e.response_body);
+        v["original_response_body"] = json!(e.original_response_body);
+    }
+    v
+}
+
+async fn api_traffic_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let since_id: u64 = query
+        .get("since_id")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let limit: usize = query
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100)
+        .clamp(1, 1000);
+    let include_bodies = query
+        .get("include_bodies")
+        .is_some_and(|v| v == "true" || v == "1");
+    let host = query.get("host").map(|v| v.to_lowercase());
+    let method = query.get("method").map(|v| v.to_uppercase());
+    let status: Option<u16> = query.get("status").and_then(|v| v.parse().ok());
+    let q = query.get("q").map(|v| v.to_lowercase());
+    let traffic = state.engine.traffic.lock().expect("traffic lock").clone();
+    let total = traffic.len();
+    let filtered: Vec<&TrafficEntry> = traffic
+        .iter()
+        .filter(|e| {
+            e.id > since_id
+                && host
+                    .as_ref()
+                    .is_none_or(|h| e.host.to_lowercase().contains(h))
+                && method.as_ref().is_none_or(|m| &e.method == m)
+                && status.is_none_or(|s| e.status == Some(s))
+                && q.as_ref()
+                    .is_none_or(|needle| e.url.to_lowercase().contains(needle))
+        })
+        .collect();
+    let page: Vec<Value> = filtered
+        .iter()
+        .take(limit)
+        .map(|e| traffic_summary(e, include_bodies))
+        .collect();
+    let next_since_id = page
+        .last()
+        .and_then(|v| v["id"].as_u64())
+        .unwrap_or(since_id);
+    Json(json!({
+        "ok": true, "total": total, "matched": filtered.len(),
+        "returned": page.len(), "next_since_id": next_since_id,
+        "traffic": page,
+    }))
+    .into_response()
+}
+
+async fn api_traffic_one(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let traffic = state.engine.traffic.lock().expect("traffic lock").clone();
+    match traffic.iter().find(|e| e.id == id) {
+        Some(e) => Json(json!({"ok": true, "entry": traffic_summary(e, true)})).into_response(),
+        None => error_response(
+            StatusCode::NOT_FOUND,
+            "traffic_not_found",
+            format!("No traffic entry with id {id}."),
+        ),
+    }
+}
+
+async fn api_rules_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    let set = state.engine.rules.read().expect("rules lock").clone();
+    Json(
+        json!({"ok": true, "rules": set.rules, "scenarios": set.scenarios,
+        "rule_stats": state.engine.rule_stats(),
+        "interception": state.engine.diagnostics()}),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RuleUpsertRequest {
+    rule: Rule,
+}
+
+async fn api_rules_upsert(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(mut req): Json<RuleUpsertRequest>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    if req.rule.id.trim().is_empty() {
+        req.rule.id = format!("rule-{}", now_unix());
+    }
+    // Scripts never auto-run from an API upsert; human re-enables in GUI.
+    let script_was_enabled = req.rule.script_enabled;
+    if script_was_enabled {
+        req.rule.script_enabled = false;
+    }
+    let inactive_reason = {
+        let mut set = state.engine.rules.write().expect("rules lock");
+        let probe = RuleSet {
+            version: set.version,
+            rules: vec![req.rule.clone()],
+            scenarios: set.scenarios.clone(),
+        };
+        let problems = probe.validate();
+        if !problems.is_empty() {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_rule", problems.join("\n"));
+        }
+        let inactive = req.rule.scenario_id.as_ref().and_then(|sid| {
+            set.scenarios
+                .iter()
+                .find(|s| &s.id == sid && !s.enabled)
+                .map(|s| format!("scenario '{}' is OFF, rule inactive until enabled", s.name))
+        });
+        match set.rules.iter_mut().find(|r| r.id == req.rule.id) {
+            Some(existing) => *existing = req.rule.clone(),
+            None => set.rules.push(req.rule.clone()),
+        }
+        save_rules(&set);
+        inactive
+    };
+    refresh(&state).await;
+    Json(
+        json!({"ok": true, "rule": req.rule, "inactive_reason": inactive_reason,
+        "script_disabled": script_was_enabled}),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RuleDeleteRequest {
+    id: String,
+}
+
+async fn api_rules_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<RuleDeleteRequest>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    {
+        let mut set = state.engine.rules.write().expect("rules lock");
+        let before = set.rules.len();
+        set.rules.retain(|r| r.id != req.id);
+        if set.rules.len() == before {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "rule_not_found",
+                format!("No rule with id '{}'.", req.id),
+            );
+        }
+        save_rules(&set);
+    }
+    refresh(&state).await;
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn api_breakpoints_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !authorized(&state, &headers, &query) {
+        return unauthorized();
+    }
+    Json(json!({"ok": true,
+        "breakpoints": *state.engine.breakpoints.read().expect("bp lock"),
+        "paused": state.engine.paused_list()}))
+    .into_response()
+}
+
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route(
@@ -1677,12 +2830,37 @@ fn router(state: Arc<AppState>) -> Router {
                 )
             }),
         )
+        .route("/api/health", get(api_health))
+        .route("/api/openapi.json", get(api_openapi))
         .route("/api/state", get(api_state))
+        .route("/api/traffic", get(api_traffic_list))
+        .route("/api/traffic/{id}", get(api_traffic_one))
         .route("/api/connect", post(api_connect))
+        .route(
+            "/api/devices",
+            get(api_devices_list).post(api_devices_upsert),
+        )
+        .route("/api/devices/delete", post(api_devices_delete))
+        .route("/api/package/inspect", post(api_package_inspect))
+        .route("/api/apps/list", post(api_apps_list))
+        .route("/api/tizen/profiles", get(api_tizen_profiles_list))
+        .route(
+            "/api/tizen/profiles/import",
+            post(api_tizen_profiles_import),
+        )
+        .route(
+            "/api/tizen/profiles/delete",
+            post(api_tizen_profiles_delete),
+        )
         .route("/api/disconnect", post(api_disconnect))
-        .route("/api/rules", post(api_rules))
+        .route("/api/rules", get(api_rules_list).post(api_rules))
+        .route("/api/rules/upsert", post(api_rules_upsert))
+        .route("/api/rules/delete", post(api_rules_delete))
         .route("/api/scenarios/toggle", post(api_scenario_toggle))
-        .route("/api/breakpoints", post(api_breakpoints))
+        .route(
+            "/api/breakpoints",
+            get(api_breakpoints_get).post(api_breakpoints),
+        )
         .route("/api/paused/resolve", post(api_paused_resolve))
         .route("/api/traffic/clear", post(api_traffic_clear))
         .route("/api/simulator/run", post(api_simulator_run))
@@ -1709,6 +2887,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/export/snippets", post(api_export_snippets))
         .route("/api/validate-schema", post(api_validate_schema))
         .route("/api/viewers", post(api_viewers))
+        // App packages (.ipk/.wgt) arrive base64-encoded and can be big.
+        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -1723,23 +2903,73 @@ fn open_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-async fn serve(port: u16, no_open: bool) {
+async fn serve(port: u16, no_open: bool, simulator: bool, preconnect: Option<ConnectRequest>) {
+    serve_quiet(port, no_open, simulator, preconnect, false).await
+}
+
+async fn serve_quiet(
+    port: u16,
+    no_open: bool,
+    simulator: bool,
+    preconnect: Option<ConnectRequest>,
+    quiet: bool,
+) {
     let state = Arc::new(AppState {
         engine: Engine::new(load_rules()),
         connection: Mutex::new(None),
         simulator: Mutex::new(None),
         servlet: Mutex::new(None),
-        token: make_token(),
+        token: std::env::var("CDP_INTERCEPTOR_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(make_token),
         status_message: std::sync::Mutex::new(None),
+        simulator_enabled: simulator,
+        progress: std::sync::Mutex::new(ProgressState {
+            stage: String::new(),
+            message: String::new(),
+            active: false,
+        }),
+        print_progress: preconnect.is_some(),
+        devices_cache: std::sync::Mutex::new(None),
     });
+    if let Some(req) = preconnect {
+        match perform_connect(&state, req).await {
+            Ok(label) => println!("Connected to {label}."),
+            Err(message) => {
+                eprintln!("Could not connect: {message}");
+                eprintln!("The GUI will still open so you can fix the details there.");
+            }
+        }
+    }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .expect("bind GUI port");
     let actual_port = listener.local_addr().expect("local addr").port();
     let url = format!("http://127.0.0.1:{actual_port}/?token={}", state.token);
-    println!("CDPInterceptor is running.");
-    println!("Open the GUI: {url}");
-    println!("Press Ctrl+C to stop. The GUI only listens on this computer (127.0.0.1).");
+    // Agent discovery: session.json in the working directory (same
+    // trust boundary as devices.json/rules.json; loopback only).
+    {
+        let dir = store::working_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let session = json!({
+            "service": "cdp-interceptor", "version": env!("CARGO_PKG_VERSION"),
+            "port": actual_port, "url": format!("http://127.0.0.1:{actual_port}/"),
+            "token": state.token, "pid": std::process::id(),
+            "started_unix": now_unix(), "health": "/api/health", "openapi": "/api/openapi.json",
+        });
+        let _ = std::fs::write(dir.join("session.json"), session.to_string());
+    }
+    if quiet {
+        // MCP --start: stdout belongs to JSON-RPC; log to stderr.
+        eprintln!(
+            "CDPInterceptor GUI server running on http://127.0.0.1:{actual_port}/ (MCP mode)"
+        );
+    } else {
+        println!("CDPInterceptor is running.");
+        println!("Open the GUI: {url}");
+        println!("Press Ctrl+C to stop. The GUI only listens on this computer (127.0.0.1).");
+    }
     if !no_open {
         open_browser(&url);
     }
@@ -1795,7 +3025,9 @@ async fn headless(
         match cdp_url {
             Some(url) => url,
             None => {
-                eprintln!("Headless mode needs --cdp-url or --simulator.");
+                eprintln!(
+                    "Headless mode needs --cdp-url (or --simulator for the built-in simulator)."
+                );
                 return 2;
             }
         }
@@ -1849,16 +3081,144 @@ async fn headless(
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    let simulator = simulator_enabled(cli.simulator);
     match cli.command {
-        None => serve(7317, false).await,
-        Some(Command::Serve { port, no_open }) => serve(port, no_open).await,
+        None => serve(60000, false, simulator, None).await,
+        Some(Command::Serve { port, no_open }) => serve(port, no_open, simulator, None).await,
+        Some(Command::Connect {
+            host,
+            platform,
+            passphrase,
+            package,
+            app_id,
+            device,
+            name,
+            tizen_profile,
+            no_save,
+            force_reinstall,
+            port,
+            no_open,
+        }) => {
+            // Resolve --device by saved name or id.
+            let device_id = device.as_ref().map(|wanted| {
+                let store = load_store();
+                store
+                    .devices
+                    .iter()
+                    .find(|d| &d.id == wanted || d.name.eq_ignore_ascii_case(wanted))
+                    .map(|d| d.id.clone())
+                    .unwrap_or_else(|| wanted.clone())
+            });
+            let package = match package {
+                Some(path) => {
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "package".into());
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            use base64::Engine as _;
+                            Some(PackagePayload {
+                                file_name,
+                                data_base64: base64::engine::general_purpose::STANDARD
+                                    .encode(bytes),
+                            })
+                        }
+                        Err(e) => {
+                            eprintln!("Could not read {}: {e}", path.display());
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                None => None,
+            };
+            let req = ConnectRequest {
+                platform: platform.unwrap_or_default(),
+                host: host.unwrap_or_default(),
+                passphrase: passphrase.unwrap_or_default(),
+                app_id: app_id.unwrap_or_default(),
+                device_id,
+                package,
+                save_device: Some(!no_save),
+                force_reinstall,
+                device_name: name,
+                tizen_profile,
+                ..Default::default()
+            };
+            serve(port, no_open, simulator, Some(req)).await;
+        }
+        Some(Command::Devices) => {
+            let store = load_store();
+            if store.devices.is_empty() {
+                println!("No saved devices yet. Connect to a TV once and it will be saved here.");
+                println!("Working directory: {}", store::working_dir().display());
+                return;
+            }
+            for d in &store.devices {
+                println!(
+                    "{}\t{}\t{}\t{}\tapp={}\tlast_used={}",
+                    d.name,
+                    d.platform,
+                    d.host,
+                    d.id,
+                    d.app_id.as_deref().unwrap_or("-"),
+                    d.last_used_unix
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "-".into())
+                );
+            }
+            println!("Working directory: {}", store::working_dir().display());
+        }
+        Some(Command::InspectPackage { path }) => {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "package".into());
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    eprintln!("Could not read {}: {e}", path.display());
+                    std::process::exit(2);
+                }
+            };
+            match package::inspect_package_bytes(&file_name, &bytes) {
+                Ok(info) => {
+                    println!("platform:   {}", platform_name(&info.platform));
+                    println!("app_id:     {}", info.app_id);
+                    println!("package_id: {}", info.package_id.as_deref().unwrap_or("-"));
+                    println!("title:      {}", info.title.as_deref().unwrap_or("-"));
+                    println!("version:    {}", info.version.as_deref().unwrap_or("-"));
+                    println!("file_name:  {}", info.file_name);
+                }
+                Err(e) => {
+                    eprintln!("Could not inspect {}: {e}", path.display());
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(Command::Headless {
             cdp_url,
-            simulator,
             rules,
             duration,
         }) => {
             std::process::exit(headless(cdp_url, simulator, rules, duration).await);
+        }
+        Some(Command::Mcp { start, port }) => {
+            if start {
+                // GUI server in-process, quietly: stdout is JSON-RPC.
+                tokio::spawn(serve_quiet(port, true, simulator, None, true));
+                // Wait until session.json points at a live server.
+                for _ in 0..100 {
+                    if reqwest::get(format!("http://127.0.0.1:{port}/api/health"))
+                        .await
+                        .is_ok_and(|r| r.status().is_success())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            mcp::run().await;
         }
         Some(Command::Validate { file }) => {
             let text = match std::fs::read_to_string(&file) {
@@ -1891,5 +3251,84 @@ async fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_api_tests {
+    use super::*;
+
+    #[test]
+    fn openapi_covers_agent_surface() {
+        let doc = openapi_json();
+        assert_eq!(doc["openapi"], "3.1.0");
+        for p in [
+            "/api/health",
+            "/api/traffic",
+            "/api/rules/upsert",
+            "/api/connect",
+            "/api/paused/resolve",
+            "/api/export/har",
+        ] {
+            assert!(doc["paths"].get(p).is_some(), "missing {p}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rules_persistence_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cdp-interceptor-rules-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn rules_round_trip_through_working_dir_file() {
+        let dir = temp_dir("round-trip");
+        let path = dir.join("rules.json");
+        let mut set = builtin_ruleset();
+        set.rules.clear();
+        save_rules_to(&path, &set);
+        let loaded = load_rules_from(&path, None);
+        assert_eq!(loaded.rules.len(), 0);
+        assert_eq!(loaded.scenarios.len(), set.scenarios.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_rules_migrate_once() {
+        let dir = temp_dir("legacy");
+        let legacy = dir.join("legacy").join("rules.json");
+        let path = dir.join("home").join("rules.json");
+        let mut set = builtin_ruleset();
+        set.rules.clear();
+        save_rules_to(&legacy, &set);
+        let loaded = load_rules_from(&path, Some(&legacy));
+        assert_eq!(loaded.rules.len(), 0);
+        assert!(path.exists(), "migration writes the new location");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_rules_are_kept_aside_not_overwritten() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("rules.json");
+        std::fs::write(&path, "{not json").expect("write corrupt");
+        let loaded = load_rules_from(&path, None);
+        assert_eq!(loaded.rules.len(), builtin_ruleset().rules.len());
+        assert!(!path.exists(), "corrupt file moved aside");
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(kept.len(), 1, "corrupt copy preserved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

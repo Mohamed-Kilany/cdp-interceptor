@@ -1053,14 +1053,14 @@ mod tests {
         );
         settings.host_mappings.push(HostMapping {
             from: "api.example.com".into(),
-            to: "127.0.0.1:7318".into(),
+            to: "127.0.0.1:60001".into(),
             enabled: true,
         });
         assert_eq!(
             settings
                 .map_host("https://api.example.com/api/catalog?limit=10")
                 .unwrap(),
-            "https://127.0.0.1:7318/api/catalog?limit=10"
+            "https://127.0.0.1:60001/api/catalog?limit=10"
         );
         let mut throttle = Throttle {
             enabled: true,

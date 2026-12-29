@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>CDPInterceptor — Intercept TV app traffic</title>
+<meta name="color-scheme" content="light dark">
+<title>CDPInterceptor</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -13,85 +13,77 @@
 <div class="app-shell">
   <!-- ======================= Sidebar ======================= -->
   <aside class="sidebar" aria-label="Primary">
-    <div class="brand">
+    <div class="brand" title="CDPInterceptor">
       <div class="brand-mark" aria-hidden="true">
         <svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true">
           <rect x="2.5" y="5" width="27" height="19" rx="3.5" stroke="currentColor" stroke-width="2.4"/>
           <path d="M11 28.5h10" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
-          <path d="M8 14.5h6l2.2-4 3 7 2.2-3H24" stroke="#2dd4bf" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M8 14.5h6l2.2-4 3 7 2.2-3H24" stroke="#4C9AFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-      </div>
-      <div class="brand-text">
-        <strong>CDPInterceptor</strong>
-        <span>TV traffic, under your control</span>
       </div>
     </div>
 
     <nav class="side-nav" aria-label="Sections">
-      <button type="button" class="nav-item is-active" data-view="traffic" aria-current="page">
+      <button type="button" class="nav-item is-active" data-view="home" aria-current="page" title="Home" aria-label="Home">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 11 8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1Z" stroke="currentColor" stroke-width="2" fill="none" stroke-linejoin="round"/></svg>
+        <span class="nav-label">Home</span>
+      </button>
+      <button type="button" class="nav-item" data-view="traffic" title="Traffic" aria-label="Traffic">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <span>Traffic</span>
+        <span class="nav-label">Traffic</span>
         <span class="nav-badge" id="badge-traffic" hidden>0</span>
       </button>
-      <button type="button" class="nav-item" data-view="browser">
+      <button type="button" class="nav-item" data-view="browser" title="Browser" aria-label="Browser">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 3.5v5M20.5 12h-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <span>Browser</span>
+        <span class="nav-label">Browser</span>
         <span class="nav-badge" id="badge-browser" hidden>on</span>
       </button>
-      <button type="button" class="nav-item" data-view="tools">
+      <button type="button" class="nav-item" data-view="tools" title="Tools" aria-label="Tools">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6.5a4 4 0 0 1 5.6-3.6l-3 3 1.4 2.8 3-1.2a4 4 0 0 1-5 4.4L8 20.4a2.1 2.1 0 0 1-3-3l8.5-8.5a4 4 0 0 1 1-2.4Z" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linejoin="round"/></svg>
-        <span>Tools</span>
+        <span class="nav-label">Tools</span>
         <span class="nav-badge" id="badge-tools" hidden>0</span>
       </button>
-      <button type="button" class="nav-item" data-view="rules">
+      <button type="button" class="nav-item" data-view="rules" title="Rules" aria-label="Rules">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14M5 12h9M5 19h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="18.5" cy="12" r="2.4" fill="currentColor"/></svg>
-        <span>Rules</span>
+        <span class="nav-label">Rules</span>
         <span class="nav-badge" id="badge-rules" hidden>0</span>
       </button>
-      <button type="button" class="nav-item" data-view="scenarios">
+      <button type="button" class="nav-item" data-view="scenarios" title="Scenarios" aria-label="Scenarios">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2" stroke="currentColor" stroke-width="2"/><rect x="13" y="13" width="7" height="7" rx="2" stroke="currentColor" stroke-width="2"/><rect x="13" y="4" width="7" height="7" rx="2" fill="currentColor" opacity=".55"/><rect x="4" y="13" width="7" height="7" rx="2" fill="currentColor" opacity=".55"/></svg>
-        <span>Scenarios</span>
+        <span class="nav-label">Scenarios</span>
         <span class="nav-badge" id="badge-scenarios" hidden>0</span>
       </button>
-      <button type="button" class="nav-item" data-view="breakpoints">
+      <button type="button" class="nav-item" data-view="breakpoints" title="Breakpoints" aria-label="Breakpoints">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2"/><path d="M10 8.5v7M14 8.5v7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
-        <span>Breakpoints</span>
+        <span class="nav-label">Breakpoints</span>
         <span class="nav-badge nav-badge--alert" id="badge-paused" hidden>0</span>
       </button>
-      <button type="button" class="nav-item" data-view="servlet">
+      <button type="button" class="nav-item" data-view="servlet" title="Local servlet" aria-label="Local servlet">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="2" stroke="currentColor" stroke-width="2"/><rect x="4" y="13" width="16" height="7" rx="2" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="7.5" r="1.3" fill="currentColor"/><circle cx="8" cy="16.5" r="1.3" fill="currentColor"/></svg>
-        <span>Local servlet</span>
+        <span class="nav-label">Local servlet</span>
         <span class="nav-badge" id="badge-servlet" hidden>on</span>
       </button>
-      <button type="button" class="nav-item" data-view="settings">
+      <button type="button" class="nav-item" data-view="settings" title="Settings &amp; help" aria-label="Settings &amp; help">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="2"/><path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3M6 6l2.1 2.1M15.9 15.9L18 18M18 6l-2.1 2.1M8.1 15.9L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <span>Settings &amp; help</span>
+        <span class="nav-label">Settings &amp; help</span>
       </button>
     </nav>
-
-    <div class="sidebar-foot">
-      <div class="sidebar-tip">
-        <strong>New here?</strong>
-        <p>Launch your own browser in an isolated profile, or try the simulator — no TV needed either way.</p>
-        <button type="button" class="btn btn--ghost-light btn--small" id="sidebar-local-browser">Open a local browser</button>
-        <button type="button" class="btn btn--ghost-light btn--small" id="sidebar-simulator">Try the simulator</button>
-      </div>
-      <p class="sidebar-version">Runs locally · works offline</p>
-    </div>
+    <div class="sidebar-foot"><button type="button" class="nav-item" id="theme-toggle" title="Toggle theme" aria-label="Toggle light or dark theme"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg><span class="nav-label">Theme</span></button></div>
   </aside>
 
   <!-- ======================= Main column ======================= -->
   <div class="main-column">
     <header class="topbar">
       <div class="topbar-title">
-        <h1 id="view-title">Traffic</h1>
-        <p id="view-subtitle">Every request your TV app makes, live.</p>
+        <h1 id="view-title">Home</h1>
       </div>
       <div class="topbar-actions">
         <span class="status-pill status-pill--disconnected" id="connection-pill" role="status" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="connection-pill-text">Not connected</span>
         </span>
+        <span class="status-pill status-pill--mode" id="mode-pill" role="status" title="Interception mode"><span id="mode-pill-text">Pass-through</span></span>
+        <button type="button" class="btn btn--secondary" id="pause-all-btn" aria-pressed="false" title="Pause every request (breakpoint)">Pause all</button>
         <button type="button" class="btn btn--primary" id="connect-btn">Connect…</button>
         <button type="button" class="btn btn--secondary" id="disconnect-btn" hidden>Disconnect</button>
       </div>
@@ -99,20 +91,115 @@
 
     <div class="demo-banner" id="demo-banner" role="alert" hidden>
       <strong>Demo mode.</strong>
-      <span>We couldn't reach the CDPInterceptor service, so this is just the interface shell. Start the app and open the link it prints to connect for real.</span>
+      <span>Service unreachable — start the app and open its link.</span>
     </div>
 
     <div class="paused-alert" id="paused-alert" role="alert" hidden>
-      <span><strong id="paused-alert-text">A request is paused</strong> — the TV is waiting for you.</span>
+      <span><strong id="paused-alert-text">A request is paused</strong></span>
       <button type="button" class="btn btn--small btn--primary" id="paused-alert-btn">Review it now</button>
     </div>
 
     <main id="main" class="main" tabindex="-1">
 
+
+      <!-- ======================= Home / connect ======================= -->
+      <section class="view is-active" id="view-home" aria-label="Home and connect">
+        <div class="section-head">
+          <div>
+            <h2>Connect</h2>
+          </div>
+        </div>
+
+        <div class="home-grid">
+          <div class="card">
+            <h3>Saved devices</h3>
+            <div id="home-devices"></div>
+          </div>
+
+          <div class="card">
+            <h3 id="home-form-title">Add a TV</h3>
+            <form id="home-form" novalidate>
+              <div class="field-row">
+                <div class="field">
+                  <label for="home-name">Name</label>
+                  <input type="text" id="home-name" placeholder="Living room TV" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="home-platform">Platform</label>
+                  <select id="home-platform">
+                    <option value="webos">LG webOS TV</option>
+                    <option value="tizen">Samsung Tizen TV</option>
+                    <option value="chromium">Chromium</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="home-host">IP address / host</label>
+                  <input type="text" id="home-host" placeholder="192.168.1.50" autocomplete="off" inputmode="decimal">
+                </div>
+                <div class="field" id="home-passphrase-field">
+                  <label for="home-passphrase">Developer Mode passphrase</label>
+                  <input type="password" id="home-passphrase" placeholder="Shown in the Developer Mode app" autocomplete="off">
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="home-app-id">App ID (optional)</label>
+                  <input type="text" id="home-app-id" placeholder="Leave blank to connect to the running app" autocomplete="off">
+                </div>
+                <div class="field" id="home-tizen-profile-field" hidden>
+                  <label for="home-tizen-profile">Tizen signing profile</label>
+                  <select id="home-tizen-profile"><option value="">Default / first imported</option></select>
+                </div>
+              </div>
+
+              <div class="drop-zone" id="package-drop" tabindex="0" role="button" aria-label="Drop an .ipk or .wgt app package, or activate to choose a file">
+                <strong>Drop .ipk / .wgt</strong>
+                <input type="file" id="package-file" accept=".ipk,.wgt" class="visually-hidden" aria-label="Choose an app package file">
+              </div>
+              <div id="package-info" aria-live="polite"></div>
+
+              <label class="checkbox-row">
+                <input type="checkbox" id="home-save" checked>
+                <span>Save this device for next time</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="home-force-reinstall">
+                <span>Always reinstall the package</span>
+              </label>
+
+              <div class="form-error" id="home-error" role="alert" hidden></div>
+              <ol class="progress-steps" id="connect-progress" hidden>
+                <li data-stage="checking">Checking</li>
+                <li data-stage="signing">Signing</li>
+                <li data-stage="installing">Installing</li>
+                <li data-stage="launching">Launching</li>
+                <li data-stage="connecting">Connecting</li>
+                <li data-stage="live">Live</li>
+              </ol>
+              <p class="wizard-status" id="home-progress-message" role="status" aria-live="polite" hidden></p>
+
+              <div class="stack-actions stack-actions--row">
+                <button type="submit" class="btn btn--primary btn--large" id="home-connect">Connect</button>
+                <button type="button" class="btn btn--secondary" id="home-save-device">Save device</button>
+                <button type="button" class="btn btn--secondary" id="home-apps-btn">Pick from installed apps</button>
+                <button type="button" class="btn btn--secondary" id="home-reset" hidden>Cancel edit</button>
+              </div>
+              <div id="home-apps" aria-live="polite"></div>
+            </form>
+          </div>
+        </div>
+      </section>
+
       <!-- ======================= Traffic ======================= -->
-      <section class="view is-active" id="view-traffic" aria-labelledby="view-title">
+      <section class="view" id="view-traffic" aria-labelledby="view-title">
         <div class="card toolbar-card">
           <div class="toolbar">
+            <div class="segmented mode-switch" role="group" aria-label="Traffic mode: structure tree or sequence stream">
+              <button type="button" data-traffic-mode="structure" aria-pressed="false" title="Structure: grouped by host and path (T)">Structure</button>
+              <button type="button" data-traffic-mode="sequence" class="is-active" aria-pressed="true" title="Sequence: chronological stream (T)">Sequence</button>
+            </div>
             <div class="search-box">
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="2"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
               <label class="visually-hidden" for="traffic-filter">Filter traffic by text</label>
@@ -139,10 +226,11 @@
               </select>
             </div>
             <div class="toolbar-spacer"></div>
-            <button type="button" class="btn btn--primary" id="compose-open-btn">+ Compose request</button>
+            <button type="button" class="btn btn--primary" id="compose-open-btn">Compose request</button>
             <button type="button" class="btn btn--secondary" id="import-har-btn">Import HAR</button>
             <input type="file" id="import-har-file" accept=".har,application/json" class="visually-hidden" aria-label="Choose a HAR file to import">
             <button type="button" class="btn btn--secondary" id="export-har-btn">Export HAR</button>
+            <button type="button" class="btn btn--secondary" id="live-tail-toggle" aria-pressed="true">Live tail</button>
             <button type="button" class="btn btn--secondary" id="clear-traffic-btn">Clear</button>
           </div>
           <div class="toolbar toolbar--second">
@@ -152,13 +240,9 @@
             </div>
             <button type="button" class="btn btn--secondary btn--small" id="flow-help-btn" aria-expanded="false" aria-controls="flow-help">Filter help</button>
             <button type="button" class="btn btn--secondary btn--small" id="flow-save-btn">Save filter</button>
-            <div class="segmented" role="group" aria-label="Traffic view">
-              <button type="button" data-traffic-view="sequence" class="is-active" aria-pressed="true">Sequence</button>
-              <button type="button" data-traffic-view="structure" aria-pressed="false">Structure</button>
-              <button type="button" data-traffic-view="timeline" aria-pressed="false">Timeline</button>
-            </div>
+            <button type="button" class="btn btn--secondary btn--small" id="timeline-toggle" aria-pressed="false" title="Timeline bars instead of the sequence table">Timeline</button>
             <div class="field-inline field-inline--grow">
-              <label for="focus-hosts">Focus hosts <span class="muted">(comma separated, blank = all)</span></label>
+              <label for="focus-hosts">Focus hosts</label>
               <span class="inline-action"><input type="text" id="focus-hosts" placeholder="api.example.com, cdn.example.com" autocomplete="off" spellcheck="false">
               <button type="button" class="btn btn--secondary btn--small" id="focus-hosts-apply">Apply</button></span>
             </div>
@@ -174,20 +258,18 @@
               <li><code>~t image</code> resource type &nbsp;·&nbsp; <code>~h authorization</code> headers contain &nbsp;·&nbsp; <code>~marked</code> starred only</li>
               <li>Examples: <code>~m POST ~d api !~u health</code> &nbsp;·&nbsp; <code>~c 4xx OR ~c 5xx</code> &nbsp;·&nbsp; plain words search everything.</li>
             </ul>
-            <p class="hint">Click an example to try it:
-              <button type="button" class="chip-btn" data-flow-example="~m POST">~m POST</button>
-              <button type="button" class="chip-btn" data-flow-example="~c 5xx">~c 5xx</button>
-              <button type="button" class="chip-btn" data-flow-example="~b token">~b token</button>
-              <button type="button" class="chip-btn" data-flow-example="!~d analytics">!~d analytics</button>
-            </p>
           </div>
           <div class="saved-filters" id="saved-filters" aria-label="Saved filters"></div>
           <p class="toolbar-meta" id="traffic-meta" aria-live="polite"></p>
           <p class="flow-error" id="flow-error" role="alert" hidden></p>
         </div>
 
-        <div class="traffic-layout" id="traffic-layout">
-          <div class="card table-card">
+        <div class="traffic-layout" id="traffic-layout" data-mode="sequence" data-inspector="overview">
+          <aside class="card structure-pane" id="structure-pane" aria-label="Structure: traffic grouped by host and path">
+            <div class="structure-head"><span>Structure</span><button type="button" class="btn btn--secondary btn--small" id="structure-clear" title="Clear the structure filter">All hosts</button></div>
+            <div class="structure-tree" id="structure-tree"></div>
+          </aside>
+          <div class="card table-card" id="sequence-pane">
             <div class="table-wrap">
               <table class="traffic-table">
                 <thead>
@@ -209,12 +291,13 @@
                   <svg viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12L16 12h5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </div>
                 <h2 id="traffic-empty-title">No traffic yet</h2>
-                <p id="traffic-empty-text">Connect a TV (or the simulator), then use the app on the TV. Every request it makes will appear here, live.</p>
+                <p id="traffic-empty-text">Connect a device.</p>
                 <button type="button" class="btn btn--primary" id="traffic-empty-connect">Connect a device</button>
               </div>
             </div>
           </div>
 
+          <div class="traffic-splitter" id="traffic-splitter" role="separator" aria-orientation="vertical" aria-label="Resize inspector" title="Drag to resize" hidden></div>
           <aside class="card detail-card" id="traffic-detail" aria-label="Request details" hidden>
             <div class="detail-head">
               <div>
@@ -222,6 +305,13 @@
                 <p class="detail-url" id="detail-url"></p>
               </div>
               <button type="button" class="icon-btn" id="detail-close" aria-label="Close request details">×</button>
+            </div>
+            <div class="inspector-tabs" role="tablist" aria-label="Inspector">
+              <button type="button" role="tab" data-inspector-tab="overview" class="is-active" aria-selected="true">Overview</button>
+              <button type="button" role="tab" data-inspector-tab="request" aria-selected="false">Request</button>
+              <button type="button" role="tab" data-inspector-tab="response" aria-selected="false">Response</button>
+              <button type="button" role="tab" data-inspector-tab="json" aria-selected="false">JSON</button>
+              <button type="button" role="tab" data-inspector-tab="raw" aria-selected="false">Raw</button>
             </div>
             <div class="detail-actions">
               <button type="button" class="btn btn--primary btn--small" id="detail-create-rule">Create rule from this response</button>
@@ -246,7 +336,6 @@
         <div class="section-head">
           <div>
             <h2>Browser controls</h2>
-            <p>Drive the connected local browser (or Chromium endpoint) without touching it: navigate, reload, screenshot, emulate a TV screen, switch tabs.</p>
           </div>
           <div class="section-head-actions">
             <button type="button" class="btn btn--primary" id="browser-connect-btn">Connect a browser…</button>
@@ -271,7 +360,7 @@
                 <label class="switch-row">
                   <input type="checkbox" id="browser-cache-disabled">
                   <span class="switch" aria-hidden="true"></span>
-                  <span><strong>Disable cache</strong><small>Every load fetches fresh from the network.</small></span>
+                  <span><strong>Disable cache</strong></span>
                 </label>
                 <div class="stack-actions stack-actions--row">
                   <button type="button" class="btn btn--secondary btn--small" id="browser-clear-cache">Clear cache</button>
@@ -281,7 +370,6 @@
                 <div class="field">
                   <label for="browser-ua">User-Agent string</label>
                   <input type="text" id="browser-ua" placeholder="Leave blank and apply to restore the real one" autocomplete="off" spellcheck="false">
-                  <p class="hint">Pretend to be a TV browser, a phone, anything. Reload after applying.</p>
                 </div>
                 <div class="stack-actions stack-actions--row">
                   <button type="button" class="btn btn--secondary btn--small" id="browser-ua-apply">Apply User-Agent</button>
@@ -303,14 +391,14 @@
                   <button type="button" class="btn btn--secondary btn--small" id="browser-metrics-clear">Clear emulation</button>
                 </div>
                 <h3 class="mt">Open tabs</h3>
-                <div id="browser-tabs"><p class="muted">Press “List tabs” to see the browser's pages.</p></div>
+                <div id="browser-tabs"></div>
                 <div class="stack-actions stack-actions--row">
                   <button type="button" class="btn btn--secondary btn--small" id="browser-tabs-refresh">List tabs</button>
                 </div>
               </div>
               <div>
                 <h3>Screenshot</h3>
-                <div id="browser-shot"><p class="muted">No screenshot yet — press Screenshot above.</p></div>
+                <div id="browser-shot"></div>
               </div>
             </div>
           </div>
@@ -323,7 +411,7 @@
               <label class="visually-hidden" for="ws-filter">Filter WebSocket frames</label>
               <input type="search" id="ws-filter" placeholder="Filter frames by text or URL…" autocomplete="off">
             </div>
-            <div class="log-list" id="ws-list"><p class="muted">No WebSocket frames captured yet. They appear here live when the app opens a socket.</p></div>
+            <div class="log-list" id="ws-list"></div>
           </div>
           <div class="card">
             <h3>Console <span class="muted" id="console-count"></span></h3>
@@ -331,7 +419,7 @@
               <label class="visually-hidden" for="console-filter">Filter console messages</label>
               <input type="search" id="console-filter" placeholder="Filter console messages…" autocomplete="off">
             </div>
-            <div class="log-list" id="console-list"><p class="muted">No console messages yet. <code>console.log</code>, warnings and page errors will show up here.</p></div>
+            <div class="log-list" id="console-list"></div>
           </div>
         </div>
       </section>
@@ -341,7 +429,6 @@
         <div class="section-head">
           <div>
             <h2>Tools</h2>
-            <p>The Charles / mitmproxy toolbox: block or allow hosts, strip caching and cookies, rewrite hostnames, throttle the network, mirror traffic to disk. Changes apply when you press <strong>Save tools</strong>.</p>
           </div>
           <div class="section-head-actions">
             <span class="muted" id="tools-dirty-note" hidden>Unsaved changes</span>
@@ -352,19 +439,16 @@
         <div class="settings-grid">
           <div class="card">
             <h3>Block list</h3>
-            <p class="muted">Requests matching a pattern are answered immediately with the status you choose — they never reach the server. Patterns match host + path text (e.g. <code>analytics</code>, <code>*.ads.example.com</code>).</p>
             <div id="tools-block-rows"></div>
             <button type="button" class="btn btn--secondary btn--small" id="tools-block-add">+ Add block pattern</button>
             <h3 class="mt">Allow list</h3>
             <div class="field">
               <label for="tools-allow">Only allow these patterns (one per line)</label>
               <textarea id="tools-allow" rows="4" placeholder="api.example.com&#10;cdn.example.com" spellcheck="false"></textarea>
-              <p class="hint">Leave empty to allow everything. When filled, anything not matching is blocked — powerful, and easy to lock yourself out with, so start narrow.</p>
             </div>
             <div class="field">
               <label for="tools-focus">Focus hosts (comma separated)</label>
               <input type="text" id="tools-focus" placeholder="api.example.com" autocomplete="off" spellcheck="false">
-              <p class="hint">Same focus filter as on the Traffic tab: keep your eyes (and the list) on the hosts that matter.</p>
             </div>
           </div>
 
@@ -372,7 +456,6 @@
             <h3>Request hygiene</h3>
             <div id="tools-toggles"></div>
             <h3 class="mt">Host mappings</h3>
-            <p class="muted">Send requests for one host to another — e.g. production API → your staging box, or → the local servlet.</p>
             <div id="tools-map-rows"></div>
             <button type="button" class="btn btn--secondary btn--small" id="tools-map-add">+ Add host mapping</button>
           </div>
@@ -382,12 +465,11 @@
             <label class="switch-row">
               <input type="checkbox" id="throttle-enabled">
               <span class="switch" aria-hidden="true"></span>
-              <span><strong>Throttle the network</strong><small>Make a fast desk connection behave like a bad hotel Wi-Fi.</small></span>
+              <span><strong>Throttle the network</strong></span>
             </label>
             <div class="field">
               <label for="throttle-preset">Preset</label>
               <select id="throttle-preset"><option value="">Custom…</option></select>
-              <p class="hint">Picking a preset fills the numbers below; tweak them freely afterwards.</p>
             </div>
             <div class="field-row">
               <div class="field"><label for="throttle-latency">Latency (ms)</label><input type="number" id="throttle-latency" min="0" step="10" value="0"></div>
@@ -397,17 +479,14 @@
               <div class="field"><label for="throttle-bandwidth">Bandwidth (kbps, 0 = unlimited)</label><input type="number" id="throttle-bandwidth" min="0" step="10" value="0"></div>
               <div class="field"><label for="throttle-reliability">Reliability (% that succeed)</label><input type="number" id="throttle-reliability" min="0" max="100" step="1" value="100"></div>
             </div>
-            <p class="hint"><strong>Honest note:</strong> throttling rides on the browser/TV's own network emulation (CDP <code>Network.emulateNetworkConditions</code>) where the device supports it. Latency and bandwidth are approximated by the device; jitter and reliability may be simulated by delaying/failing requests instead. Old TV browsers may ignore some of it — watch the Traffic timings to confirm it's biting.</p>
             <h3 class="mt">Mirror &amp; autosave</h3>
             <div class="field">
               <label for="tools-mirror">Mirror folder (on this computer)</label>
               <input type="text" id="tools-mirror" placeholder="/path/to/mirror — blank = off" autocomplete="off" spellcheck="false">
-              <p class="hint">Response bodies are written to files mirroring host/path, Charles-style.</p>
             </div>
             <div class="field">
               <label for="tools-autosave">Autosave session file</label>
               <input type="text" id="tools-autosave" placeholder="/path/to/session.json — blank = off" autocomplete="off" spellcheck="false">
-              <p class="hint">The session (traffic, rules, tools) is written here periodically so a crash doesn't eat your test run.</p>
             </div>
           </div>
         </div>
@@ -419,7 +498,6 @@
         <div class="section-head">
           <div>
             <h2>Rules</h2>
-            <p>Rules watch for matching requests and change what happens next — fake an error, edit a response, slow things down. Lower priority numbers run first.</p>
           </div>
           <div class="section-head-actions">
             <button type="button" class="btn btn--secondary" id="import-rules-btn">Import</button>
@@ -432,9 +510,7 @@
         </div>
 
         <div class="card chaos-card" id="chaos-gallery" hidden>
-          <h3>Chaos presets — ready-made trouble</h3>
-          <p class="muted">Each preset creates a scenario (switched <strong>off</strong>) containing one rule that matches every request.
-          Switch the scenario on when you're ready, and narrow the rule's match first if you only want one endpoint to suffer.</p>
+          <h3>Chaos presets</h3>
           <div class="chaos-grid" id="chaos-grid"></div>
         </div>
 
@@ -470,7 +546,6 @@
                 <svg viewBox="0 0 24 24"><path d="M5 5h14M5 12h9M5 19h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="18.5" cy="12" r="2.4" fill="currentColor"/></svg>
               </div>
               <h2>No rules yet</h2>
-              <p>Start with a ready-made scenario, or create your first rule. A good first try: match a request and set its status to 500 to see how the app handles a server error.</p>
               <button type="button" class="btn btn--primary" id="rules-empty-new">Create your first rule</button>
             </div>
           </div>
@@ -479,7 +554,6 @@
             <div class="detail-head">
               <div>
                 <h2 id="editor-title">New rule</h2>
-                <p class="muted">Fill in what to look for, then what to do. Everything else can stay blank.</p>
               </div>
               <button type="button" class="icon-btn" id="editor-close" aria-label="Close rule editor">×</button>
             </div>
@@ -487,7 +561,7 @@
               <div class="form-error" id="rule-form-error" role="alert" hidden></div>
 
               <details class="editor-section" open>
-                <summary><span class="section-step">1</span> Basics <span class="section-sub">name, tags, folder, priority</span></summary>
+                <summary><span class="section-step">1</span> Basics</summary>
                 <div class="section-body">
                   <div class="field">
                     <label for="rule-name">Rule name <span class="required" aria-hidden="true">*</span></label>
@@ -497,39 +571,34 @@
                     <div class="field">
                       <label for="rule-tags">Tags (comma separated)</label>
                       <input type="text" id="rule-tags" placeholder="smoke, checkout, flaky" autocomplete="off">
-                      <p class="hint">For filtering the rules list, e.g. everything tagged “smoke”.</p>
                     </div>
                     <div class="field">
                       <label for="rule-folder">Folder</label>
                       <input type="text" id="rule-folder" placeholder="e.g. Playback" autocomplete="off" list="folder-suggestions">
                       <datalist id="folder-suggestions"></datalist>
-                      <p class="hint">A simple label to group related rules. Type a new one or pick an existing folder.</p>
                     </div>
                   </div>
                   <div class="field-row">
                     <div class="field">
                       <label for="rule-priority">Priority</label>
                       <input type="number" id="rule-priority" min="0" step="1" value="100">
-                      <p class="hint">Lower runs first when several rules match.</p>
                     </div>
                     <div class="field">
                       <label for="rule-scenario">Scenario</label>
                       <select id="rule-scenario"><option value="">None — always on its own</option></select>
-                      <p class="hint">Group rules so you can switch them together.</p>
                     </div>
                   </div>
                   <label class="switch-row">
                     <input type="checkbox" id="rule-enabled" checked>
                     <span class="switch" aria-hidden="true"></span>
-                    <span><strong>Enabled</strong><small>Turn off to keep the rule but stop it matching.</small></span>
+                    <span><strong>Enabled</strong></span>
                   </label>
                 </div>
               </details>
 
               <details class="editor-section" open>
-                <summary><span class="section-step">2</span> Match <span class="section-sub">which requests does this rule apply to?</span></summary>
+                <summary><span class="section-step">2</span> Match</summary>
                 <div class="section-body">
-                  <p class="hint">Leave a box blank to ignore it. Every filled-in condition must match.</p>
                   <div class="field">
                     <span class="field-label" id="methods-label">Methods</span>
                     <div class="chip-checks" role="group" aria-labelledby="methods-label" id="rule-methods"></div>
@@ -550,7 +619,6 @@
                       <div class="field">
                         <label for="match-host-glob">Host glob</label>
                         <input type="text" id="match-host-glob" placeholder="*.example.com" autocomplete="off" spellcheck="false">
-                        <p class="hint"><code>*</code> matches any run of characters, <code>?</code> one character.</p>
                       </div>
                       <div class="field">
                         <label for="match-path-glob">Path glob</label>
@@ -561,10 +629,9 @@
 
                   <details class="advanced" open>
                     <summary>Query parameters</summary>
-                    <p class="hint">Parameter order in the URL doesn't matter — <code>?a=1&amp;b=2</code> and <code>?b=2&amp;a=1</code> are the same here.</p>
                     <div id="query-matcher-rows"></div>
                     <button type="button" class="btn btn--secondary btn--small" data-add-matcher="query">+ Add query parameter</button>
-                    <div class="field-row" style="margin-top:12px">
+                    <div class="field-row" style="margin-top:8px">
                       <div class="field">
                         <label for="match-query-mode">How strict?</label>
                         <select id="match-query-mode">
@@ -575,7 +642,6 @@
                       <div class="field">
                         <label for="match-query-ignore">Ignore these parameters (comma separated)</label>
                         <input type="text" id="match-query-ignore" placeholder="ts, cachebuster, _" autocomplete="off">
-                        <p class="hint">Handy with “exactly these”: timestamps and cache-busters won't spoil the match.</p>
                       </div>
                     </div>
                     <div class="field">
@@ -589,7 +655,7 @@
                     <span class="field-label">Request header matchers</span>
                     <div id="header-matcher-rows"></div>
                     <button type="button" class="btn btn--secondary btn--small" data-add-matcher="header">+ Add header matcher</button>
-                    <div class="field-row" style="margin-top:12px">
+                    <div class="field-row" style="margin-top:8px">
                       <div class="field">
                         <label for="match-body">Request body contains</label>
                         <input type="text" id="match-body" placeholder="Any text that must appear in the request body" autocomplete="off">
@@ -606,7 +672,6 @@
                     <div class="field">
                       <label for="match-graphql">GraphQL operation name</label>
                       <input type="text" id="match-graphql" placeholder="GetHomeFeed" autocomplete="off">
-                      <p class="hint">Matches the <code>operationName</code> inside a GraphQL request body — the clean way to pick one GraphQL call out of many to the same URL.</p>
                     </div>
                   </details>
 
@@ -615,7 +680,6 @@
                     <div class="field">
                       <label for="match-regex">URL matches this regular expression</label>
                       <input type="text" id="match-regex" placeholder="\/api\/v[12]\/users\/(?&lt;id&gt;\d+)" autocomplete="off" spellcheck="false">
-                      <p class="hint">Named groups like <code>(?&lt;id&gt;\d+)</code> are captured and can be reused in templates.</p>
                     </div>
                     <div class="regex-tester" id="regex-tester">
                       <div class="field">
@@ -638,7 +702,6 @@
                       <div class="field">
                         <label for="match-response-statuses">Response status is one of (comma separated)</label>
                         <input type="text" id="match-response-statuses" placeholder="401, 403" autocomplete="off">
-                        <p class="hint">Only react after the real server answered with one of these — e.g. turn a real 401 into a friendly message.</p>
                       </div>
                       <div class="field">
                         <span class="field-label" id="status-classes-label">…or in these families</span>
@@ -651,7 +714,7 @@
               </details>
 
               <details class="editor-section">
-                <summary><span class="section-step">3</span> Mode &amp; cut-off <span class="section-sub">automatic, pause for editing, or only sometimes</span></summary>
+                <summary><span class="section-step">3</span> Mode &amp; cut-off</summary>
                 <div class="section-body">
                   <div class="field">
                     <label for="rule-mode">When this rule matches…</label>
@@ -661,23 +724,19 @@
                       <option value="breakpoint_response">Pause the response so I can edit it by hand</option>
                       <option value="breakpoint_both">Pause both the request and the response</option>
                     </select>
-                    <p class="hint">Paused traffic waits in the Breakpoints tab. The action below still applies if you let it continue unchanged.</p>
                   </div>
                   <div class="field-row">
                     <div class="field">
                       <label for="rule-break-limit">Pause at most this many times</label>
                       <input type="number" id="rule-break-limit" min="1" step="1" placeholder="No limit">
-                      <p class="hint">After that, matches go through automatically. Blank = no limit.</p>
                     </div>
                     <div class="field">
                       <label for="rule-delay">Delay (milliseconds)</label>
                       <input type="number" id="rule-delay" min="0" step="50" value="0">
-                      <p class="hint">Wait this long before answering. Great for testing loading spinners.</p>
                     </div>
                     <div class="field">
                       <label for="rule-delay-jitter">Extra random delay, up to (ms)</label>
                       <input type="number" id="rule-delay-jitter" min="0" step="50" value="0">
-                      <p class="hint">Jitter: each answer waits the delay plus a random amount up to this — like a real flaky network.</p>
                     </div>
                   </div>
                   <details class="advanced">
@@ -690,12 +749,10 @@
                       <div class="field">
                         <label for="cutoff-skip-first">Let the first N matches pass</label>
                         <input type="number" id="cutoff-skip-first" min="0" step="1" value="0">
-                        <p class="hint">e.g. skip 2, then start failing — tests mid-session expiry.</p>
                       </div>
                       <div class="field">
                         <label for="cutoff-every-nth">Apply to every Nth match</label>
                         <input type="number" id="cutoff-every-nth" min="0" step="1" value="0">
-                        <p class="hint">0 or 1 = every match. 3 = every third one.</p>
                       </div>
                     </div>
                     <div class="field-row">
@@ -714,7 +771,7 @@
               </details>
 
               <details class="editor-section" open>
-                <summary><span class="section-step">4</span> Action <span class="section-sub">what happens to matching traffic</span></summary>
+                <summary><span class="section-step">4</span> Action</summary>
                 <div class="section-body">
                   <div class="field">
                     <label for="action-type">Action <span id="action-stage-badge"></span></label>
@@ -740,26 +797,23 @@
                         <option value="sequence">Sequence — different answer each time (advanced)</option>
                       </optgroup>
                     </select>
-                    <p class="hint" id="action-hint"></p>
                   </div>
                   <div id="action-fields"></div>
                 </div>
               </details>
 
               <details class="editor-section" open>
-                <summary><span class="section-step">5</span> Test bench <span class="section-sub">try this draft against captured traffic</span></summary>
+                <summary><span class="section-step">5</span> Test bench</summary>
                 <div class="section-body">
-                  <p class="hint">Runs the rule exactly as written above against the traffic you've already captured — nothing is sent to the TV and the rule doesn't need saving first.
-                  <span id="test-bench-target"></span></p>
                   <button type="button" class="btn btn--secondary" id="rule-test-btn">Test against captured traffic</button>
                   <div id="rule-test-result" aria-live="polite"></div>
                 </div>
               </details>
 
               <details class="editor-section">
-                <summary><span class="section-step">6</span> Script (advanced, optional) <span class="section-sub">small sandboxed transform, off by default</span></summary>
+                <summary><span class="section-step">6</span> Script (advanced, optional)</summary>
                 <div class="section-body">
-                  <p class="hint"><strong>Only enable scripts you wrote or fully trust.</strong> A script can change the method, URL, status, headers and body of matching traffic. It runs in a sandbox with no file or network access and strict limits, and imported rules always arrive with scripts disabled — but it still rewrites your app's traffic, so treat it like code, because it is.</p>
+                  <p class="form-warning"><strong>Only enable scripts you wrote or fully trust.</strong> Sandboxed, no file/network access; imported rules arrive with scripts disabled.</p>
                   <label class="check"><input type="checkbox" id="rule-script-enabled"> Enable script for this rule</label>
                   <div class="field">
                     <label for="rule-script-stage">Run on</label>
@@ -772,7 +826,6 @@
                   <div class="field">
                     <label for="rule-script">Script (Rhai)</label>
                     <textarea id="rule-script" rows="5" spellcheck="false" placeholder="headers[&quot;x-test&quot;] = &quot;on&quot;; status = 201;"></textarea>
-                    <p class="hint">Variables you can read and change: <code>method</code>, <code>url</code>, <code>host</code>, <code>path</code>, <code>status</code>, <code>body</code>, <code>headers</code> (a map). Example: <code>if body.contains("free") { body = body.replace("free", "premium"); }</code></p>
                   </div>
                 </div>
               </details>
@@ -791,7 +844,6 @@
         <div class="section-head">
           <div>
             <h2>Scenarios</h2>
-            <p>One switch for a whole test situation — “the API is down”, “this user has no subscription”. Flip one on, then use the TV app and watch what happens.</p>
           </div>
         </div>
 
@@ -807,13 +859,11 @@
             </div>
             <button type="submit" class="btn btn--primary">Create scenario</button>
           </form>
-          <p class="hint">Then assign rules to it in the rule editor. Switching the scenario on enables all of its rules together.</p>
         </div>
 
         <div class="scenario-grid" id="scenario-grid"></div>
         <div class="card empty-state" id="scenarios-empty" hidden>
           <h2>No scenarios yet</h2>
-          <p>Create one above, then add rules to it. Scenarios are the fastest way to re-run the same test situation tomorrow.</p>
         </div>
       </section>
 
@@ -822,7 +872,6 @@
         <div class="section-head">
           <div>
             <h2>Breakpoints</h2>
-            <p>Pause requests mid-flight, edit them by hand, then let them go. Perfect for “what if the server said <em>this</em> instead?”</p>
           </div>
         </div>
 
@@ -830,14 +879,13 @@
           <label class="switch-row switch-row--big">
             <input type="checkbox" id="bp-request">
             <span class="switch" aria-hidden="true"></span>
-            <span><strong>Pause outgoing requests</strong><small>Stop each request before it leaves the TV, so you can edit the method, URL, headers or body.</small></span>
+            <span><strong>Pause outgoing requests</strong></span>
           </label>
           <label class="switch-row switch-row--big">
             <input type="checkbox" id="bp-response">
             <span class="switch" aria-hidden="true"></span>
-            <span><strong>Pause incoming responses</strong><small>Stop each response before the app sees it, so you can edit the status, headers or body.</small></span>
+            <span><strong>Pause incoming responses</strong></span>
           </label>
-          <p class="hint">Paused requests wait for you below. If you walk away, they continue on their own after a while so the TV never hangs forever — but try not to keep it waiting.</p>
         </div>
 
         <div id="paused-list" class="paused-list"></div>
@@ -846,7 +894,7 @@
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2" fill="none"/><path d="M10 8.5v7M14 8.5v7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
           </div>
           <h2>Nothing is paused</h2>
-          <p id="paused-empty-text">Turn on a breakpoint above, then use the app on the TV. The next request will stop here, ready for your edits.</p>
+          <p id="paused-empty-text">Enable a breakpoint above.</p>
         </div>
       </section>
 
@@ -855,9 +903,6 @@
         <div class="section-head">
           <div>
             <h2>Local servlet</h2>
-            <p>A tiny built-in web server that answers with your rules. Use it two ways: point a rule's
-            <strong>“Map to another server”</strong> action at it to serve local files and canned responses,
-            or call its URLs directly from the TV / another device on your network as a fake API.</p>
           </div>
         </div>
 
@@ -868,12 +913,12 @@
             <label class="switch-row switch-row--big">
               <input type="checkbox" id="servlet-enabled">
               <span class="switch" aria-hidden="true"></span>
-              <span><strong>Run the local servlet</strong><small>Off by default. While on, it serves your local-file / mapped responses on the port below.</small></span>
+              <span><strong>Run the local servlet</strong></span>
             </label>
             <label class="switch-row switch-row--big">
               <input type="checkbox" id="servlet-lan">
               <span class="switch" aria-hidden="true"></span>
-              <span><strong>Allow other devices on my network (LAN)</strong><small>Needed for a TV or phone to reach it directly. Leave off to keep it on this computer only.</small></span>
+              <span><strong>Allow other devices on my network (LAN)</strong></span>
             </label>
             <div class="form-warning" id="servlet-lan-warning" hidden>
               <strong>Security warning:</strong> with LAN access on, <em>anyone on your network</em> who knows the
@@ -883,37 +928,35 @@
             <div class="field-row">
               <div class="field">
                 <label for="servlet-port">Port</label>
-                <input type="number" id="servlet-port" min="1" max="65535" step="1" value="8787">
+                <input type="number" id="servlet-port" min="1" max="65535" step="1" value="60001">
               </div>
               <div class="field">
                 <label for="servlet-token">Access token (optional, recommended on LAN)</label>
                 <input type="password" id="servlet-token" placeholder="Leave blank for no token" autocomplete="off">
-                <p class="hint" id="servlet-token-hint">Callers add it as an <code>X-Token</code> header or <code>?token=…</code>.</p>
               </div>
             </div>
             <div class="stack-actions">
               <button type="button" class="btn btn--primary" id="servlet-apply">Apply servlet settings</button>
             </div>
             <h3 class="mt">Addresses</h3>
-            <div id="servlet-urls"><p class="muted">Start the servlet to see its addresses here.</p></div>
+            <div id="servlet-urls"></div>
           </div>
 
           <div class="card">
             <h3>Routes it will answer</h3>
-            <p class="muted">Built from your enabled local-file, local-folder and mapped rules.</p>
-            <div id="servlet-routes"><p class="muted">No routes yet — add a “local file” or “local folder” rule.</p></div>
+            <div id="servlet-routes"></div>
             <h3 class="mt">How to use it</h3>
             <ol class="steps">
               <li><strong>As a mapping target:</strong> in a rule, choose “Map to another server” and paste a servlet address — matching TV requests are answered from your machine.</li>
-              <li><strong>As a direct LAN API:</strong> turn on LAN access, then point the TV app (or <code>curl</code>) at an address above, e.g. <code>http://192.168.1.20:8787/home/feed</code>.</li>
+              <li><strong>As a direct LAN API:</strong> turn on LAN access, then point the TV app (or <code>curl</code>) at an address above, e.g. <code>http://192.168.1.20:60001/home/feed</code>.</li>
               <li>Every call is logged below so you can confirm the TV really reached it.</li>
             </ol>
           </div>
 
           <div class="card">
             <h3>Request log</h3>
-            <div id="servlet-log"><p class="muted">No requests yet.</p></div>
-            <div class="stack-actions" style="margin-top:12px">
+            <div id="servlet-log"></div>
+            <div class="stack-actions" style="margin-top:8px">
               <button type="button" class="btn btn--secondary" id="servlet-clear-log">Clear log</button>
             </div>
           </div>
@@ -925,7 +968,6 @@
         <div class="section-head">
           <div>
             <h2>Settings &amp; help</h2>
-            <p>Connection details, what this device supports, and answers to the usual questions.</p>
           </div>
         </div>
 
@@ -936,13 +978,13 @@
             <h3 class="mt">What this device supports</h3>
             <dl class="kv" id="capability-details"></dl>
             <h3 class="mt">Open pages / targets</h3>
-            <div id="targets-list"><p class="muted">Connect a device to see its open pages here.</p></div>
+            <div id="targets-list"></div>
           </div>
 
           <div class="card">
             <h3>How it works</h3>
             <ol class="steps">
-              <li><strong>Connect</strong> to your TV, a Chromium browser, or the built-in simulator.</li>
+              <li><strong>Connect</strong> to your TV (saved on Home, with or without an app package) or a Chromium browser.</li>
               <li><strong>Watch</strong> the Traffic tab while you use the app on the TV.</li>
               <li><strong>Pick a request</strong> and choose “Create rule from this response”, or write a rule from scratch.</li>
               <li><strong>Change the answer</strong> — a 500 error, edited JSON, a long delay — and see how the app copes.</li>
@@ -983,7 +1025,6 @@
 
           <div class="card">
             <h3>Your data</h3>
-            <p class="muted">Share rules with your team, or keep a copy before a big test session.</p>
             <div class="stack-actions">
               <button type="button" class="btn btn--secondary" id="settings-export-rules">Export rules &amp; scenarios (JSON)</button>
               <button type="button" class="btn btn--secondary" id="settings-import-rules">Import rules &amp; scenarios</button>
@@ -993,26 +1034,73 @@
               <button type="button" class="btn btn--secondary" id="settings-session-export">Save whole session (JSON)</button>
               <button type="button" class="btn btn--secondary" id="settings-session-import">Load a saved session</button>
             </div>
+            <h3 class="mt">Saved devices, passphrases &amp; signing profiles</h3>
+            <p class="muted" id="storage-warning">Saved TVs (including webOS passphrases) and Tizen signing profiles are stored <strong>only on this computer</strong>, in the working directory below. Nothing is uploaded. Anyone who can read that folder can read the passphrases, so treat it like a password store.</p>
+            <dl class="kv"><dt>Working directory</dt><dd><code id="working-dir">—</code></dd></dl>
             <h3 class="mt">Keyboard shortcuts</h3>
             <dl class="kv">
               <dt><kbd>/</kbd></dt><dd>Jump to the traffic filter</dd>
+              <dt><kbd>T</kbd></dt><dd>Switch Traffic between Structure and Sequence</dd>
+              <dt><kbd>↑</kbd><kbd>↓</kbd></dt><dd>Move through requests</dd>
               <dt><kbd>Esc</kbd></dt><dd>Close dialogs and panels</dd>
               <dt><kbd>Tab</kbd></dt><dd>Move through controls</dd>
             </dl>
           </div>
+          <div class="card">
+            <h3>Tizen signing profiles</h3>
+            <div id="tizen-profiles-list"></div>
+            <form id="tizen-profile-form" novalidate>
+              <div class="field">
+                <label for="tp-name">Profile name</label>
+                <input type="text" id="tp-name" placeholder="e.g. my-tv-profile" autocomplete="off">
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="tp-author-file">Author certificate (.p12)</label>
+                  <input type="file" id="tp-author-file" accept=".p12">
+                </div>
+                <div class="field">
+                  <label for="tp-author-password">Author password</label>
+                  <input type="password" id="tp-author-password" autocomplete="off">
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="tp-distributor-file">Distributor certificate (.p12)</label>
+                  <input type="file" id="tp-distributor-file" accept=".p12">
+                </div>
+                <div class="field">
+                  <label for="tp-distributor-password">Distributor password</label>
+                  <input type="password" id="tp-distributor-password" autocomplete="off">
+                </div>
+              </div>
+              <div class="form-error" id="tp-error" role="alert" hidden></div>
+              <div class="stack-actions">
+                <button type="submit" class="btn btn--primary" id="tp-import">Import signing profile</button>
+              </div>
+            </form>
+          </div>
         </div>
       </section>
     </main>
+    <footer class="status-bar" aria-label="Status">
+      <span id="sb-connection">Not connected</span>
+      <span class="sb-sep" aria-hidden="true">|</span>
+      <span id="sb-mode">Pass-through</span>
+      <span class="sb-sep" aria-hidden="true">|</span>
+      <span id="sb-counts">0 requests</span>
+      <span class="sb-spacer"></span>
+      <span id="sb-version">CDPInterceptor</span>
+    </footer>
   </div>
 </div>
 
 <!-- ======================= Connection wizard ======================= -->
 <div class="modal-backdrop" id="wizard-backdrop" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="wizard-title" aria-describedby="wizard-subtitle">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="wizard-title">
     <div class="modal-head">
       <div>
         <h2 id="wizard-title">Connect a browser or device</h2>
-        <p id="wizard-subtitle">Pick what you're testing. We'll guide you through the rest — it takes about a minute.</p>
       </div>
       <button type="button" class="icon-btn" id="wizard-close" aria-label="Close connection dialog">×</button>
     </div>
@@ -1024,34 +1112,27 @@
           <label class="platform-card platform-card--hero">
             <input type="radio" name="platform" value="local-browser" checked>
             <span class="platform-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 3.5v5M20.5 12h-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
-            <strong>Local browser — start here</strong>
-            <small>Launch Chrome, Edge, Chromium or Brave on this computer in an isolated profile, or attach to one already running. Full interception, screenshots and TV-size emulation, no hardware needed.</small>
+            <strong>Local browser</strong>
+            
             <span class="platform-tag">Recommended</span>
           </label>
           <label class="platform-card">
             <input type="radio" name="platform" value="webos">
             <span class="platform-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M9 21h6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
             <strong>LG webOS TV</strong>
-            <small>A real LG smart TV on your network</small>
+            
           </label>
           <label class="platform-card">
             <input type="radio" name="platform" value="tizen">
             <span class="platform-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M9 21h6M12 17v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
             <strong>Samsung Tizen TV</strong>
-            <small>A real Samsung smart TV on your network</small>
+            
           </label>
           <label class="platform-card">
             <input type="radio" name="platform" value="chromium">
             <span class="platform-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="3.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 3.5v5M20.5 12h-5M5.8 18.2l3.6-3.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
             <strong>Chromium browser</strong>
-            <small>Chrome or Edge started with remote debugging</small>
-          </label>
-          <label class="platform-card platform-card--demo">
-            <input type="radio" name="platform" value="simulator">
-            <span class="platform-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></span>
-            <strong>Built-in simulator</strong>
-            <small>Instant demo with sample traffic — no TV needed</small>
-            <span class="platform-tag">Easiest start</span>
+            
           </label>
         </div>
       </fieldset>
@@ -1077,7 +1158,6 @@
     <div class="modal-head">
       <div>
         <h2 id="compose-title">Compose a request</h2>
-        <p>Send a request straight from this machine — a brand-new one, an edited replay of captured traffic, or the same call repeated to shake out flakiness.</p>
       </div>
       <button type="button" class="icon-btn" id="compose-close" aria-label="Close compose dialog">×</button>
     </div>
@@ -1117,8 +1197,7 @@
   </div>
 </div>
 
-<div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false"></div>
-
 <script src="app.js"></script>
+<div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

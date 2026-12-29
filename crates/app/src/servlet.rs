@@ -38,7 +38,7 @@ impl Default for ServletConfig {
         Self {
             enabled: false,
             lan: false,
-            port: 7318,
+            port: 60001,
             token: String::new(),
         }
     }

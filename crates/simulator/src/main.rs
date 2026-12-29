@@ -23,6 +23,7 @@ async fn main() {
         SimulatorConfig {
             flavour,
             legacy_only: legacy,
+            ..Default::default()
         },
     )
     .await

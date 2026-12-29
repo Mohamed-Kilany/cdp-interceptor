@@ -1152,6 +1152,26 @@ impl RuleSet {
         problems
     }
 
+    /// Rules the user enabled that can never fire because their scenario
+    /// is off (or missing). v0.4.5 bench trap: the rule list showed the
+    /// rule enabled with a "Malformed JSON" chip, but candidates() was
+    /// empty, so connect armed nothing and mode stayed "none".
+    pub fn enabled_but_inactive(&self) -> Vec<&Rule> {
+        self.rules
+            .iter()
+            .filter(|r| r.enabled && !self.scenario_enabled(r))
+            .collect()
+    }
+
+    pub fn scenario_name(&self, rule: &Rule) -> Option<&str> {
+        rule.scenario_id.as_deref().and_then(|id| {
+            self.scenarios
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.name.as_str())
+        })
+    }
+
     fn scenario_enabled(&self, rule: &Rule) -> bool {
         match &rule.scenario_id {
             None => true,
