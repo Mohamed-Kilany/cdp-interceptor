@@ -9,9 +9,10 @@ Full, honest comparison with Charles Proxy and mitmproxy — including where the
 [![CI](https://github.com/Mohamed-Kilany/cdp-interceptor/actions/workflows/ci.yml/badge.svg)](https://github.com/Mohamed-Kilany/cdp-interceptor/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
-[![Status: Early development](https://img.shields.io/badge/status-early%20development-yellow.svg)](#status)
+[![Release](https://img.shields.io/github/v/release/Mohamed-Kilany/cdp-interceptor)](https://github.com/Mohamed-Kilany/cdp-interceptor/releases/latest)
 
-> **Status: early development.** CDPInterceptor is being built in the open. The design, rule format, and docs in this repository describe where it is heading; not every feature below is released yet, and there may not be a downloadable build yet. Watch / star the repo, please report what works (and what doesn't) on real TVs — see [docs/compatibility.md](docs/compatibility.md).
+> **Status: v0.7.0 released, real-TV verified.** Verified end to end on an LG 2022 (webOS 4.6, Chrome 87 engine — legacy interception fallback) and a Samsung QA55Q60DAUXZN (Tizen 8.0): package-first install/launch, live traffic, rule interception, breakpoints, HAR export. Download: **[latest release](https://github.com/Mohamed-Kilany/cdp-interceptor/releases/latest)** · [v0.7.0 notes](docs/releases/v0.7.0.md). Please report what works (and what doesn't) on your TV — see [docs/compatibility.md](docs/compatibility.md).
+
 
 ---
 
@@ -43,7 +44,7 @@ So CDPInterceptor connects over CDP and gives you **request breakpoints and resp
 
 And it is **one self-contained binary**: the web GUI is embedded, and the webOS and Tizen connection logic is implemented in-process (see [How it works](#how-it-works)). No Node.js. No `ares` CLI. No Tizen Studio. Download, run, connect.
 
-## Quick start (TV package flow, v0.4)
+## Quick start (TV package flow)
 
 Run the binary, open the GUI (port 60000), add your TV once (IP +
 Developer Mode passphrase for LG), then **drop your `.ipk` (webOS) or
@@ -51,31 +52,39 @@ Developer Mode passphrase for LG), then **drop your `.ipk` (webOS) or
 from the package, checks whether it is installed, installs it if not
 (Tizen: re-signs for your TV's DUID with your imported Samsung profile),
 launches it in inspect/debug mode and connects — live traffic follows.
-Saved TVs, passphrases and Tizen profiles live in
+Saved TVs, cached webOS keys, Tizen profiles **and your rules/scenarios**
+(persisted, migrated, atomically saved) live in
 `~/.cdp-interceptor` (`%USERPROFILE%\.cdp-interceptor` on Windows),
 local only. No Node, no ares CLI, no Tizen Studio.
+
+> **Samsung single-client note:** the TV's `sdbd` accepts one client.
+> CDPInterceptor's native SDB implementation connects directly first —
+> no Samsung tooling needed. Only if something else (Tizen Studio, a
+> running `sdb` server) already holds that session does it ride the
+> existing local sdb server as a fallback, and it says so plainly.
 
 ## Features
 
 - **Local browser debugging** — launch or attach to Chrome/Chromium over
   remote debugging, with browser controls (navigate, reload, back/forward)
   and TV-resolution viewport emulation. No proxy, no CA certificate; the
-  same rules then run unchanged on webOS/Tizen. *(v0.3)*
-- **Traffic views & filter language** — chronological, structure (host/path
-  tree) and timeline views, a flow filter language, mark flows and attach
-  notes. *(v0.3)*
+  same rules then run unchanged on webOS/Tizen.
+- **Enterprise GUI, Charles-style modes** — exclusive **Structure**
+  (host/path tree) | **Sequence** (stream) switch, so the inspector gets
+  the room; compact Jira-like density, light and dark themes, icon rail,
+  status bar. Plus timeline view, flow filter language, marks and notes.
 - **Content viewers** — form, multipart, cookies, image, raw, hex, base64
   and GraphQL viewers, WebSocket frame and app-console viewers, and
-  JSON-schema validation badges, alongside the JSON tree editor. *(v0.3)*
+  JSON-schema validation badges, alongside the JSON tree editor.
 - **Compose, repeat, sessions** — compose requests, edit-and-replay and
   repeat captured flows, session save/load with autosave, mirror responses
-  to a folder, and export as cURL, Python or `fetch`. *(v0.3)*
+  to a folder, and export as cURL, Python or `fetch`.
 - **Proxy-tool toggles, CDP-style** — block/allow lists, no-cache,
   block-cookies, anticomp, sticky auth/cookies, host mapping, and
-  throttling presets. *(v0.3)*
+  throttling presets.
 - **Sandboxed scripting** — optional Rhai scripts per rule: off by default,
   per-rule opt-in, no IO. A shared scenario file never becomes code
-  execution on a tester's machine. *(v0.3)*
+  execution on a tester's machine.
 - **Pause & edit (breakpoints)** — global or per-rule breakpoints before the
   request, after the response, or both; conditional on the matcher, with an
   optional break limit. Edit, continue, fulfil, fail, or save the edited call
@@ -119,7 +128,6 @@ local only. No Node, no ares CLI, no Tizen Studio.
 
 ## Quick start
 
-> No release build yet? Skip to [Simulator demo](#simulator-demo) or [Building from source](#building-from-source). This section describes the intended flow once releases are published.
 
 1. **Download** the archive for your OS from the [GitHub Releases](https://github.com/Mohamed-Kilany/cdp-interceptor/releases) page and unzip it. You get one binary: `cdp-interceptor` (`cdp-interceptor.exe` on Windows).
 2. **Run it:**
@@ -135,7 +143,7 @@ local only. No Node, no ares CLI, no Tizen Studio.
    ```
 
 3. **Open that URL** in your browser. Keep the terminal open while you test; `Ctrl+C` stops everything.
-4. **Connect a target** with the wizard: choose **Local browser** (launch/attach Chrome/Chromium — the quickest start), **LG webOS**, **Samsung Tizen**, **Generic CDP**, or **Simulator**, and follow the prompts.
+4. **Connect a target** with the wizard: choose **Local browser** (launch/attach Chrome/Chromium — the quickest start), **LG webOS**, **Samsung Tizen**, **Generic CDP**, and follow the prompts.
    - webOS: [docs/webos-setup.md](docs/webos-setup.md)
    - Tizen: [docs/tizen-setup.md](docs/tizen-setup.md)
 5. **Launch / relaunch your TV app** in debug mode as the wizard directs, pick the app target, and watch requests appear in the traffic list.
@@ -143,21 +151,11 @@ local only. No Node, no ares CLI, no Tizen Studio.
 
 **Tester tip:** you do not need Node.js, the `ares` CLI, Tizen Studio, or a proxy certificate at any point. If a guide tells you to install those for CDPInterceptor, it's out of date — please file an issue.
 
-## Simulator demo
+## Simulator (debug only)
 
-No TV handy? The built-in simulator pretends to be a device running a small demo app that calls a fake backend, so you can learn the GUI and test rules safely:
-
-```bash
-./cdp-interceptor --simulator
-```
-
-Then open the printed GUI URL, connect to the **Simulator** target, and try:
-
-1. Enable the **Empty catalogue** scenario and reload the demo catalogue — it should show its empty state.
-2. Enable **Flaky backend** — the first calls fail with `500`, then succeed; watch the demo app's retry behaviour.
-3. Add a breakpoint rule for the catalogue path, reload, edit the paused response body, and continue.
-
-The simulator is also what the project's end-to-end tests run against, so behaviour you see there is behaviour CI checks on every change.
+A built-in simulator exists for development and end-to-end tests. It is
+hidden from the UI and enabled only with `--simulator` or
+`CDP_INTERCEPTOR_SIMULATOR=1`; it is not part of the tester flow.
 
 ## How it works
 
@@ -233,13 +231,13 @@ Action types: `pass`, `modify_request`, `redirect`, `replace_response`, `patch_j
 
 ## CLI / headless usage
 
-The GUI is the default, but everything important is scriptable. Intended shape (check `--help` on your build; flags may change during early development):
+The GUI is the default, but everything important is scriptable. Check `--help` on your build for the full list:
 
 ```bash
 # GUI + wizard (default)
 ./cdp-interceptor
 
-# Simulator, no TV needed
+# Simulator (debug only, hidden from UI)
 ./cdp-interceptor --simulator
 
 # Headless: connect to a CDP endpoint and apply a scenario file
@@ -295,9 +293,11 @@ If you can trust a CA on your target and want a general proxy, Charles/mitmproxy
   bytes, not us.
 - **WebSocket frames are viewable**, not editable: CDP `Fetch` pauses
   HTTP requests/responses, not socket frames.
-- **Early development.** Rule format and features are still settling
-  before 1.0, and real-TV coverage depends on device reports — see
-  [docs/compatibility.md](docs/compatibility.md).
+- **Pre-1.0.** Rule format may still change; real-TV coverage so far is
+  LG 2022/webOS 4.6 and Samsung Tizen 8.0 (see above) — other model
+  years depend on device reports, see
+  [docs/compatibility.md](docs/compatibility.md). Native player/DRM
+  licence traffic may bypass CDP.
 
 ## Platform setup
 
