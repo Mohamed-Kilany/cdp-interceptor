@@ -1,5 +1,22 @@
 # CDPInterceptor — build progress
 
+## v0.7.0 — MCP server for AI agents (2026-12-29)
+- Kilany changed his mind on the MCP wrapper ("I would need to have a
+  MCP"). Same self-contained binary, new `cdp-interceptor mcp`
+  subcommand: JSON-RPC 2.0 over stdio, protocol negotiation
+  (2025-06-18 / 2025-03-26 / 2024-11-05), no new dependencies.
+- 19 agent-ergonomic tools (health, state_summary, diagnostics,
+  list_devices, connect_device, connect_package by local path or
+  base64, disconnect, traffic_query/get/clear, rules_list,
+  rule_upsert/delete, scenario_toggle, breakpoints_get/set,
+  paused_list/resolve, export_har to path) + 4 resources
+  (cdp://state, traffic/recent, rules, devices). Structured content
+  + text mirror; structured tool errors.
+- Thin client of the running GUI server via session.json (re-read per
+  call, env overrides); `--start` runs the GUI server in-process
+  quietly (stdout is JSON-RPC). Clear server_not_running error
+  otherwise. Docs: docs/mcp.md with client registration JSON.
+
 ## v0.6.2 — legacy breakpoints + bench verification (2026-12-28)
 - Bench on LG 2022 (v0.6.1): connect saved device, traffic, login-codes rule
   intercepted in legacy mode (seen 2, intercepted 1 after arming, malformed

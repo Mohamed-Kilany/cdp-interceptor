@@ -14,6 +14,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+mod mcp;
 mod servlet;
 
 use cdp_interceptor_core::{
@@ -130,6 +131,16 @@ enum Command {
     },
     /// Validate a rules/scenarios JSON file.
     Validate { file: PathBuf },
+    /// MCP server over stdio for AI agents (JSON-RPC 2.0).
+    /// Talks to the running GUI server via session.json; see docs/mcp.md.
+    Mcp {
+        /// Also start the GUI server in-process (quietly) if needed.
+        #[arg(long)]
+        start: bool,
+        /// GUI port when --start is used (0 picks a free port).
+        #[arg(long, default_value_t = 60000)]
+        port: u16,
+    },
 }
 
 struct ActiveConnection {
@@ -2893,6 +2904,16 @@ fn open_browser(url: &str) {
 }
 
 async fn serve(port: u16, no_open: bool, simulator: bool, preconnect: Option<ConnectRequest>) {
+    serve_quiet(port, no_open, simulator, preconnect, false).await
+}
+
+async fn serve_quiet(
+    port: u16,
+    no_open: bool,
+    simulator: bool,
+    preconnect: Option<ConnectRequest>,
+    quiet: bool,
+) {
     let state = Arc::new(AppState {
         engine: Engine::new(load_rules()),
         connection: Mutex::new(None),
@@ -2939,9 +2960,16 @@ async fn serve(port: u16, no_open: bool, simulator: bool, preconnect: Option<Con
         });
         let _ = std::fs::write(dir.join("session.json"), session.to_string());
     }
-    println!("CDPInterceptor is running.");
-    println!("Open the GUI: {url}");
-    println!("Press Ctrl+C to stop. The GUI only listens on this computer (127.0.0.1).");
+    if quiet {
+        // MCP --start: stdout belongs to JSON-RPC; log to stderr.
+        eprintln!(
+            "CDPInterceptor GUI server running on http://127.0.0.1:{actual_port}/ (MCP mode)"
+        );
+    } else {
+        println!("CDPInterceptor is running.");
+        println!("Open the GUI: {url}");
+        println!("Press Ctrl+C to stop. The GUI only listens on this computer (127.0.0.1).");
+    }
     if !no_open {
         open_browser(&url);
     }
@@ -3174,6 +3202,23 @@ async fn main() {
             duration,
         }) => {
             std::process::exit(headless(cdp_url, simulator, rules, duration).await);
+        }
+        Some(Command::Mcp { start, port }) => {
+            if start {
+                // GUI server in-process, quietly: stdout is JSON-RPC.
+                tokio::spawn(serve_quiet(port, true, simulator, None, true));
+                // Wait until session.json points at a live server.
+                for _ in 0..100 {
+                    if reqwest::get(format!("http://127.0.0.1:{port}/api/health"))
+                        .await
+                        .is_ok_and(|r| r.status().is_success())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            mcp::run().await;
         }
         Some(Command::Validate { file }) => {
             let text = match std::fs::read_to_string(&file) {

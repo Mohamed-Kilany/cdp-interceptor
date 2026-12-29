@@ -251,6 +251,16 @@ The GUI is the default, but everything important is scriptable. Intended shape (
 ./cdp-interceptor validate examples/scenarios/expired-token.json
 ```
 
+## MCP server for AI agents
+
+`cdp-interceptor mcp` speaks the Model Context Protocol over stdio —
+19 agent-ergonomic tools (connect, traffic, rules, scenarios,
+breakpoints, HAR export) plus resources, in the same self-contained
+binary. It attaches to the running GUI server via `session.json`, or
+starts it in-process with `--start`. Registration JSON and the tool
+table: **[docs/mcp.md](docs/mcp.md)**. Raw HTTP/OpenAPI access for
+agents is documented in [docs/agent-api.md](docs/agent-api.md).
+
 Headless mode is for repeatable manual-test setups and automation: same rules, no clicking. It still binds any local control interface to loopback and still needs the per-run token — see [SECURITY.md](SECURITY.md).
 
 ## How it compares
