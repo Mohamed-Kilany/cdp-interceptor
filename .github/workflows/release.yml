@@ -137,11 +137,17 @@ jobs:
       - name: Download all build artefacts
         uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          path: artifacts
 
-      - name: List release assets
-        run: ls -la dist
+      - name: Assemble release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for d in artifacts/cdp-interceptor-*-unknown-linux-gnu artifacts/cdp-interceptor-*-apple-darwin artifacts/cdp-interceptor-x86_64-pc-windows-msvc; do
+            [ -d "$d" ] && cp "$d"/* dist/
+          done
+          ls -la dist
 
       # Creates the release for the tag (or updates it if it exists)
       # and attaches archives + checksum files. Release notes are
