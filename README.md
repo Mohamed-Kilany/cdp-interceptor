@@ -254,10 +254,30 @@ The GUI is the default, but everything important is scriptable. Check `--help` o
 `cdp-interceptor mcp` speaks the Model Context Protocol over stdio —
 19 agent-ergonomic tools (connect, traffic, rules, scenarios,
 breakpoints, HAR export) plus resources, in the same self-contained
-binary. It attaches to the running GUI server via `session.json`, or
-starts it in-process with `--start`. Registration JSON and the tool
-table: **[docs/mcp.md](docs/mcp.md)**. Raw HTTP/OpenAPI access for
-agents is documented in [docs/agent-api.md](docs/agent-api.md).
+binary. Register it with any MCP client (adjust the path to your
+binary; on Windows use the `.exe` path):
+
+```json
+{
+  "mcpServers": {
+    "cdp-interceptor": {
+      "command": "/path/to/cdp-interceptor",
+      "args": ["mcp", "--start"]
+    }
+  }
+}
+```
+
+`--start` launches the GUI server in-process, so the agent needs
+nothing running beforehand. Drop `--start` to attach to a GUI server
+you launched yourself (`cdp-interceptor serve`) via `session.json` —
+agent and GUI then share the same session and traffic. If the MCP
+client runs under a different account than the GUI server, point both
+at the same working directory so `session.json` discovery matches,
+e.g. `"env": { "CDP_INTERCEPTOR_HOME": "/path/to/.cdp-interceptor" }`.
+Full tool table: **[docs/mcp.md](docs/mcp.md)**. Raw HTTP/OpenAPI
+access for agents is documented in
+[docs/agent-api.md](docs/agent-api.md).
 
 Headless mode is for repeatable manual-test setups and automation: same rules, no clicking. It still binds any local control interface to loopback and still needs the per-run token — see [SECURITY.md](SECURITY.md).
 
