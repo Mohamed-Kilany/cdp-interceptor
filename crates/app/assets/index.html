@@ -11,93 +11,83 @@
 <a class="skip-link" href="#main">Skip to main content</a>
 
 <div class="app-shell">
-  <!-- ======================= Sidebar ======================= -->
-  <aside class="sidebar" aria-label="Primary">
-    <div class="brand" title="CDPInterceptor">
-      <div class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true">
-          <rect x="2.5" y="5" width="27" height="19" rx="3.5" stroke="currentColor" stroke-width="2.4"/>
-          <path d="M11 28.5h10" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
-          <path d="M8 14.5h6l2.2-4 3 7 2.2-3H24" stroke="#4C9AFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-      </div>
-    </div>
-
-    <nav class="side-nav" aria-label="Sections">
-      <button type="button" class="nav-item is-active" data-view="home" aria-current="page" title="Home" aria-label="Home">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 11 8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1Z" stroke="currentColor" stroke-width="2" fill="none" stroke-linejoin="round"/></svg>
-        <span class="nav-label">Home</span>
-      </button>
-      <button type="button" class="nav-item" data-view="traffic" title="Traffic" aria-label="Traffic">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <span class="nav-label">Traffic</span>
-        <span class="nav-badge" id="badge-traffic" hidden>0</span>
-      </button>
-      <button type="button" class="nav-item" data-view="browser" title="Browser" aria-label="Browser">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" fill="none"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 3.5v5M20.5 12h-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <span class="nav-label">Browser</span>
-        <span class="nav-badge" id="badge-browser" hidden>on</span>
-      </button>
-      <button type="button" class="nav-item" data-view="tools" title="Tools" aria-label="Tools">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6.5a4 4 0 0 1 5.6-3.6l-3 3 1.4 2.8 3-1.2a4 4 0 0 1-5 4.4L8 20.4a2.1 2.1 0 0 1-3-3l8.5-8.5a4 4 0 0 1 1-2.4Z" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linejoin="round"/></svg>
-        <span class="nav-label">Tools</span>
-        <span class="nav-badge" id="badge-tools" hidden>0</span>
-      </button>
-      <button type="button" class="nav-item" data-view="rules" title="Rules" aria-label="Rules">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14M5 12h9M5 19h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="18.5" cy="12" r="2.4" fill="currentColor"/></svg>
-        <span class="nav-label">Rules</span>
-        <span class="nav-badge" id="badge-rules" hidden>0</span>
-      </button>
-      <button type="button" class="nav-item" data-view="scenarios" title="Scenarios" aria-label="Scenarios">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2" stroke="currentColor" stroke-width="2"/><rect x="13" y="13" width="7" height="7" rx="2" stroke="currentColor" stroke-width="2"/><rect x="13" y="4" width="7" height="7" rx="2" fill="currentColor" opacity=".55"/><rect x="4" y="13" width="7" height="7" rx="2" fill="currentColor" opacity=".55"/></svg>
-        <span class="nav-label">Scenarios</span>
-        <span class="nav-badge" id="badge-scenarios" hidden>0</span>
-      </button>
-      <button type="button" class="nav-item" data-view="breakpoints" title="Breakpoints" aria-label="Breakpoints">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2"/><path d="M10 8.5v7M14 8.5v7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
-        <span class="nav-label">Breakpoints</span>
-        <span class="nav-badge nav-badge--alert" id="badge-paused" hidden>0</span>
-      </button>
-      <button type="button" class="nav-item" data-view="servlet" title="Local servlet" aria-label="Local servlet">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="2" stroke="currentColor" stroke-width="2"/><rect x="4" y="13" width="16" height="7" rx="2" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="7.5" r="1.3" fill="currentColor"/><circle cx="8" cy="16.5" r="1.3" fill="currentColor"/></svg>
-        <span class="nav-label">Local servlet</span>
-        <span class="nav-badge" id="badge-servlet" hidden>on</span>
-      </button>
-      <button type="button" class="nav-item" data-view="settings" title="Settings &amp; help" aria-label="Settings &amp; help">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="2"/><path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3M6 6l2.1 2.1M15.9 15.9L18 18M18 6l-2.1 2.1M8.1 15.9L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <span class="nav-label">Settings &amp; help</span>
-      </button>
+  <!-- One slim Charles-style toolbar: view icons, session actions, connection. -->
+  <header class="charles-toolbar main-toolbar" role="toolbar" aria-label="Main">
+    <h1 id="view-title" class="visually-hidden">Home</h1>
+    <nav class="toolbar-views" aria-label="Sections">
+      <button type="button" class="nav-item tb-icon is-active" data-view="home" aria-current="page" title="Connect" aria-label="Connect"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1Z" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linejoin="round"/></svg></button>
+      <button type="button" class="nav-item tb-icon" data-view="traffic" title="Traffic" aria-label="Traffic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+      <button type="button" class="nav-item tb-icon" data-view="rules" title="Rules" aria-label="Rules"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14M5 12h9M5 19h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="18.5" cy="12" r="2.4" fill="currentColor"/></svg></button>
+      <button type="button" class="nav-item tb-icon" data-view="breakpoints" title="Breakpoints" aria-label="Breakpoints"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M10 8.5v7M14 8.5v7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      <button type="button" class="nav-item tb-icon" data-view="scenarios" title="Scenarios" aria-label="Scenarios"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.8" fill="none"/><rect x="13" y="13" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.8" fill="none"/><rect x="13" y="4" width="7" height="7" rx="1.5" fill="currentColor" opacity=".5"/><rect x="4" y="13" width="7" height="7" rx="1.5" fill="currentColor" opacity=".5"/></svg></button>
+      <button type="button" class="nav-item tb-icon" data-view="tools" title="Tools" aria-label="Tools"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6.5a4 4 0 0 1 5.6-3.6l-3 3 1.4 2.8 3-1.2a4 4 0 0 1-5 4.4L8 20.4a2.1 2.1 0 0 1-3-3l8.5-8.5a4 4 0 0 1 1-2.4Z" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round"/></svg></button>
+      <button type="button" class="nav-item tb-icon" data-view="browser" title="Browser" aria-label="Browser"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 3.5v5M20.5 12h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+      <button type="button" class="nav-item tb-icon" data-view="servlet" title="Local servlet" aria-label="Local servlet"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="1.5" stroke="currentColor" stroke-width="1.8" fill="none"/><rect x="4" y="13" width="16" height="7" rx="1.5" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="8" cy="7.5" r="1.3" fill="currentColor"/><circle cx="8" cy="16.5" r="1.3" fill="currentColor"/></svg></button>
+      <button type="button" class="nav-item tb-icon" data-view="settings" title="Settings &amp; help" aria-label="Settings &amp; help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3M6 6l2.1 2.1M15.9 15.9L18 18M18 6l-2.1 2.1M8.1 15.9L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
     </nav>
-    <div class="sidebar-foot"><button type="button" class="nav-item" id="theme-toggle" title="Toggle theme" aria-label="Toggle light or dark theme"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg><span class="nav-label">Theme</span></button></div>
-  </aside>
-
-  <!-- ======================= Main column ======================= -->
-  <div class="main-column">
-    <header class="topbar">
-      <div class="topbar-title">
-        <h1 id="view-title">Home</h1>
+    <span class="tb-sep" aria-hidden="true"></span>
+    <button type="button" class="tb-btn tb-icon tb-record" id="live-tail-toggle" aria-pressed="true" title="Record / live tail — follow new requests" aria-label="Record / live tail"><span class="rec-dot" aria-hidden="true"></span></button>
+    <button type="button" class="tb-btn tb-icon" id="clear-traffic-btn" title="Clear session" aria-label="Clear session"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V5h6v2m-8 0 1 13h8l1-13" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button type="button" class="tb-btn tb-icon" id="pause-all-btn" aria-pressed="false" title="Breakpoints — pause every request" aria-label="Breakpoints: pause every request"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14M15 5v14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>
+    <span class="tb-sep" aria-hidden="true"></span>
+    <button type="button" class="tb-btn tb-icon" id="compose-open-btn" title="Compose request" aria-label="Compose request"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round"/></svg></button>
+    <button type="button" class="tb-btn tb-icon" id="toolbar-repeat" title="Repeat selected request" aria-label="Repeat selected request"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 2.5 21 6.5l-4 4M21 6.5H8a4 4 0 0 0-4 4v1M7 21.5 3 17.5l4-4M3 17.5h13a4 4 0 0 0 4-4v-1" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button type="button" class="tb-btn tb-icon" id="export-har-btn" title="Export session as HAR" aria-label="Export session as HAR"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h11l3 3v15H5Z" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round"/><path d="M8 3v5h7V3M8 21v-7h8v7" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round"/></svg></button>
+    <details class="tb-menu" id="traffic-overflow">
+      <summary class="tb-btn tb-icon" title="Session tools" aria-label="Session tools">•••</summary>
+      <div class="tb-menu-panel">
+        <div class="tb-menu-group">
+          <button type="button" class="tb-menu-item" id="import-har-btn">Import HAR…</button>
+          <input type="file" id="import-har-file" accept=".har,application/json" class="visually-hidden" aria-label="Choose a HAR file to import">
+          <button type="button" class="tb-menu-item" id="session-export-btn">Save session…</button>
+          <button type="button" class="tb-menu-item" id="session-import-btn">Load session…</button>
+          <input type="file" id="session-import-file" accept="application/json,.json" class="visually-hidden" aria-label="Choose a session file to load">
+          <button type="button" class="tb-menu-item" id="timeline-toggle" aria-pressed="false" title="Timeline bars instead of the sequence table">Timeline view</button>
+        </div>
+        <div class="tb-menu-group">
+          <label class="tb-menu-label" for="flow-filter">Flow filter</label>
+          <input type="search" id="flow-filter" placeholder="~m POST ~d api   ·   ~c 5xx   ·   !~d analytics" autocomplete="off" spellcheck="false">
+          <div class="tb-menu-row">
+            <button type="button" class="btn btn--secondary btn--small" id="flow-help-btn" aria-expanded="false" aria-controls="flow-help">Filter help</button>
+            <button type="button" class="btn btn--secondary btn--small" id="flow-save-btn">Save filter</button>
+          </div>
+          <div class="saved-filters" id="saved-filters" aria-label="Saved filters"></div>
+          <div class="flow-help" id="flow-help" hidden>
+            <strong>Flow filters</strong> — combine terms; all must match. Use <code>OR</code> for alternatives and <code>!</code> to exclude.
+            <ul>
+              <li><code>~m POST</code> method · <code>~d api</code> host contains · <code>~u /login</code> URL contains</li>
+              <li><code>~c 5xx</code> or <code>~c 404</code> status · <code>~b token</code> body contains</li>
+              <li><code>~t image</code> resource type · <code>~h authorization</code> headers contain · <code>~marked</code> starred only</li>
+              <li>Examples: <code>~m POST ~d api !~u health</code> · <code>~c 4xx OR ~c 5xx</code></li>
+            </ul>
+          </div>
+        </div>
+        <div class="tb-menu-group">
+          <label class="tb-menu-label" for="focus-hosts">Focused hosts</label>
+          <div class="tb-menu-row">
+            <input type="text" id="focus-hosts" placeholder="api.example.com, cdn.example.com" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn--secondary btn--small" id="focus-hosts-apply">Apply</button>
+          </div>
+        </div>
       </div>
-      <div class="topbar-actions">
-        <span class="status-pill status-pill--disconnected" id="connection-pill" role="status" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="connection-pill-text">Not connected</span>
-        </span>
-        <span class="status-pill status-pill--mode" id="mode-pill" role="status" title="Interception mode"><span id="mode-pill-text">Pass-through</span></span>
-        <button type="button" class="btn btn--secondary" id="pause-all-btn" aria-pressed="false" title="Pause every request (breakpoint)">Pause all</button>
-        <button type="button" class="btn btn--primary" id="connect-btn">Connect…</button>
-        <button type="button" class="btn btn--secondary" id="disconnect-btn" hidden>Disconnect</button>
-      </div>
-    </header>
+    </details>
+    <span class="tb-spacer"></span>
+    <span class="connection-state" id="connection-pill" role="status" aria-live="polite">
+      <span class="status-dot" aria-hidden="true"></span><span id="connection-pill-text">Not connected</span>
+    </span>
+    <button type="button" class="tb-btn tb-icon" id="connect-btn" title="Connect…" aria-label="Connect"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0Z M12 17v5" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button type="button" class="tb-btn tb-icon" id="disconnect-btn" title="Disconnect" aria-label="Disconnect" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0Z M12 17v5" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button type="button" class="tb-btn tb-icon" id="theme-toggle" title="Toggle light / dark theme" aria-label="Toggle light or dark theme"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg></button>
+  </header>
 
-    <div class="demo-banner" id="demo-banner" role="alert" hidden>
-      <strong>Demo mode.</strong>
-      <span>Service unreachable — start the app and open its link.</span>
-    </div>
-
-    <div class="paused-alert" id="paused-alert" role="alert" hidden>
-      <span><strong id="paused-alert-text">A request is paused</strong></span>
-      <button type="button" class="btn btn--small btn--primary" id="paused-alert-btn">Review it now</button>
-    </div>
+  <div class="demo-banner" id="demo-banner" role="alert" hidden>
+    <strong>Demo mode.</strong>
+    <span>Service unreachable — start the app and open its link.</span>
+  </div>
+  <div class="paused-alert" id="paused-alert" role="alert" hidden>
+    <span><strong id="paused-alert-text">A request is paused</strong></span>
+    <button type="button" class="btn btn--small btn--primary" id="paused-alert-btn">Review it now</button>
+  </div>
 
     <main id="main" class="main" tabindex="-1">
 
@@ -194,135 +184,98 @@
 
       <!-- ======================= Traffic ======================= -->
       <section class="view" id="view-traffic" aria-labelledby="view-title">
-        <div class="card toolbar-card">
-          <div class="toolbar">
-            <div class="segmented mode-switch" role="group" aria-label="Traffic mode: structure tree or sequence stream">
-              <button type="button" data-traffic-mode="structure" aria-pressed="false" title="Structure: grouped by host and path (T)">Structure</button>
-              <button type="button" data-traffic-mode="sequence" class="is-active" aria-pressed="true" title="Sequence: chronological stream (T)">Sequence</button>
-            </div>
-            <div class="search-box">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="2"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-              <label class="visually-hidden" for="traffic-filter">Filter traffic by text</label>
-              <input type="search" id="traffic-filter" placeholder="Filter by host, path, rule…  ( press / )" autocomplete="off">
-            </div>
-            <div class="field-inline">
-              <label for="traffic-method">Method</label>
-              <select id="traffic-method">
-                <option value="">All</option>
-                <option>GET</option><option>POST</option><option>PUT</option>
-                <option>PATCH</option><option>DELETE</option><option>HEAD</option><option>OPTIONS</option>
-              </select>
-            </div>
-            <div class="field-inline">
-              <label for="traffic-status">Status</label>
-              <select id="traffic-status">
-                <option value="">All</option>
-                <option value="2">2xx success</option>
-                <option value="3">3xx redirect</option>
-                <option value="4">4xx client error</option>
-                <option value="5">5xx server error</option>
-                <option value="error">Failed / no response</option>
-                <option value="matched">Changed by a rule</option>
-              </select>
-            </div>
-            <div class="toolbar-spacer"></div>
-            <button type="button" class="btn btn--primary" id="compose-open-btn">Compose request</button>
-            <button type="button" class="btn btn--secondary" id="import-har-btn">Import HAR</button>
-            <input type="file" id="import-har-file" accept=".har,application/json" class="visually-hidden" aria-label="Choose a HAR file to import">
-            <button type="button" class="btn btn--secondary" id="export-har-btn">Export HAR</button>
-            <button type="button" class="btn btn--secondary" id="live-tail-toggle" aria-pressed="true">Live tail</button>
-            <button type="button" class="btn btn--secondary" id="clear-traffic-btn">Clear</button>
+        <p class="flow-error" id="flow-error" role="alert" hidden></p>
+        <div class="traffic-layout" id="traffic-layout" data-mode="structure" data-inspector="overview">
+          <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Traffic mode">
+            <button type="button" data-traffic-mode="structure" class="is-active" aria-pressed="true" title="Structure: grouped by host and path (T)">Structure</button>
+            <button type="button" data-traffic-mode="sequence" aria-pressed="false" title="Sequence: chronological stream (T)">Sequence</button>
           </div>
-          <div class="toolbar toolbar--second">
-            <div class="search-box search-box--flow">
-              <label class="visually-hidden" for="flow-filter">Flow filter expression</label>
-              <input type="search" id="flow-filter" placeholder="Flow filter:  ~m POST ~d api   ·   ~c 5xx   ·   !~d analytics" autocomplete="off" spellcheck="false">
-            </div>
-            <button type="button" class="btn btn--secondary btn--small" id="flow-help-btn" aria-expanded="false" aria-controls="flow-help">Filter help</button>
-            <button type="button" class="btn btn--secondary btn--small" id="flow-save-btn">Save filter</button>
-            <button type="button" class="btn btn--secondary btn--small" id="timeline-toggle" aria-pressed="false" title="Timeline bars instead of the sequence table">Timeline</button>
-            <div class="field-inline field-inline--grow">
-              <label for="focus-hosts">Focus hosts</label>
-              <span class="inline-action"><input type="text" id="focus-hosts" placeholder="api.example.com, cdn.example.com" autocomplete="off" spellcheck="false">
-              <button type="button" class="btn btn--secondary btn--small" id="focus-hosts-apply">Apply</button></span>
-            </div>
-            <button type="button" class="btn btn--secondary btn--small" id="session-export-btn">Save session</button>
-            <button type="button" class="btn btn--secondary btn--small" id="session-import-btn">Load session</button>
-            <input type="file" id="session-import-file" accept="application/json,.json" class="visually-hidden" aria-label="Choose a session file to load">
-          </div>
-          <div class="flow-help" id="flow-help" hidden>
-            <strong>Flow filters</strong> — combine terms; all must match. Use <code>OR</code> for alternatives and <code>!</code> to exclude.
-            <ul>
-              <li><code>~m POST</code> method &nbsp;·&nbsp; <code>~d api</code> host contains &nbsp;·&nbsp; <code>~u /login</code> URL contains</li>
-              <li><code>~c 5xx</code> or <code>~c 404</code> status &nbsp;·&nbsp; <code>~b token</code> request/response body contains</li>
-              <li><code>~t image</code> resource type &nbsp;·&nbsp; <code>~h authorization</code> headers contain &nbsp;·&nbsp; <code>~marked</code> starred only</li>
-              <li>Examples: <code>~m POST ~d api !~u health</code> &nbsp;·&nbsp; <code>~c 4xx OR ~c 5xx</code> &nbsp;·&nbsp; plain words search everything.</li>
-            </ul>
-          </div>
-          <div class="saved-filters" id="saved-filters" aria-label="Saved filters"></div>
-          <p class="toolbar-meta" id="traffic-meta" aria-live="polite"></p>
-          <p class="flow-error" id="flow-error" role="alert" hidden></p>
-        </div>
 
-        <div class="traffic-layout" id="traffic-layout" data-mode="sequence" data-inspector="overview">
-          <aside class="card structure-pane" id="structure-pane" aria-label="Structure: traffic grouped by host and path">
-            <div class="structure-head"><span>Structure</span><button type="button" class="btn btn--secondary btn--small" id="structure-clear" title="Clear the structure filter">All hosts</button></div>
-            <div class="structure-tree" id="structure-tree"></div>
+          <aside class="structure-pane" id="structure-pane" aria-label="Structure: traffic grouped by host and path">
+            <div class="structure-tree" id="structure-tree" role="tree" aria-label="Hosts and paths"></div>
           </aside>
-          <div class="card table-card" id="sequence-pane">
+
+          <div class="sequence-pane" id="sequence-pane">
             <div class="table-wrap">
               <table class="traffic-table">
                 <thead>
                   <tr>
-                    <th scope="col"><span class="visually-hidden">Starred</span></th>
-                    <th scope="col">Method</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">Request</th>
-                    <th scope="col">Type</th>
-                    <th scope="col" class="num">Time</th>
-                    <th scope="col">Rule</th>
+                    <th scope="col" class="col-code">Code</th>
+                    <th scope="col" class="col-method">Method</th>
+                    <th scope="col" class="col-host">Host</th>
+                    <th scope="col" class="col-path">Path</th>
+                    <th scope="col" class="col-start">Start</th>
+                    <th scope="col" class="col-duration">Duration</th>
+                    <th scope="col" class="col-size">Size</th>
+                    <th scope="col" class="col-status">Status</th>
                   </tr>
                 </thead>
                 <tbody id="traffic-body"></tbody>
               </table>
               <div id="traffic-alt" hidden></div>
               <div class="empty-state" id="traffic-empty">
-                <div class="empty-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12L16 12h5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                </div>
                 <h2 id="traffic-empty-title">No traffic yet</h2>
                 <p id="traffic-empty-text">Connect a device.</p>
-                <button type="button" class="btn btn--primary" id="traffic-empty-connect">Connect a device</button>
+                <button type="button" class="btn btn--primary btn--small" id="traffic-empty-connect">Connect a device</button>
               </div>
             </div>
           </div>
 
-          <div class="traffic-splitter" id="traffic-splitter" role="separator" aria-orientation="vertical" aria-label="Resize inspector" title="Drag to resize" hidden></div>
-          <aside class="card detail-card" id="traffic-detail" aria-label="Request details" hidden>
+          <div class="filter-bar" id="filter-bar">
+            <label class="filter-label" for="traffic-filter">Filter:</label>
+            <input type="search" id="traffic-filter" placeholder="" autocomplete="off" spellcheck="false">
+            <label class="focussed-check" title="Show only focused hosts"><input type="checkbox" id="focussed-only"> Focussed</label>
+            <label class="visually-hidden" for="traffic-method">Method</label>
+            <select id="traffic-method" class="tb-select" title="Method">
+              <option value="">All methods</option>
+              <option>GET</option><option>POST</option><option>PUT</option>
+              <option>PATCH</option><option>DELETE</option><option>HEAD</option><option>OPTIONS</option>
+            </select>
+            <label class="visually-hidden" for="traffic-status">Status</label>
+            <select id="traffic-status" class="tb-select" title="Status">
+              <option value="">All statuses</option>
+              <option value="2">2xx success</option>
+              <option value="3">3xx redirect</option>
+              <option value="4">4xx client error</option>
+              <option value="5">5xx server error</option>
+              <option value="error">Failed / no response</option>
+              <option value="matched">Changed by a rule</option>
+            </select>
+            <button type="button" class="tb-btn tb-icon" id="structure-clear" title="Clear filter" aria-label="Clear filter">×</button>
+          </div>
+
+          <div class="traffic-splitter" id="traffic-splitter" role="separator" aria-label="Resize panes" title="Drag to resize"></div>
+
+          <aside class="detail-card" id="traffic-detail" aria-label="Request details">
             <div class="detail-head">
-              <div>
-                <h2 id="detail-title">Request details</h2>
-                <p class="detail-url" id="detail-url"></p>
+              <div class="detail-head-text">
+                <span id="detail-title">No selection</span>
+                <span class="detail-url" id="detail-url"></span>
               </div>
-              <button type="button" class="icon-btn" id="detail-close" aria-label="Close request details">×</button>
+              <div class="detail-tools">
+                <button type="button" class="tb-btn tb-icon" id="detail-create-rule" title="Create rule from this request" aria-label="Create rule from this request"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+                <button type="button" class="tb-btn tb-icon" id="detail-copy-url" title="Copy URL" aria-label="Copy URL"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.5 1.5M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7L12.5 18.5" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round"/></svg></button>
+                <button type="button" class="tb-btn tb-icon" id="detail-copy-curl" title="Copy cURL" aria-label="Copy cURL"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 6-6 6 6 6M16 6l6 6-6 6" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                <button type="button" class="tb-btn tb-icon" id="detail-replay" title="Replay / repeat request" aria-label="Replay request"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l13-7.5Z" fill="currentColor"/></svg></button>
+                <button type="button" class="tb-btn tb-icon" id="detail-edit-replay" title="Compose (edit &amp; replay)" aria-label="Compose, edit and replay"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round"/></svg></button>
+                <button type="button" class="tb-btn tb-icon" id="detail-repeat" title="Repeat…" aria-label="Repeat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 2.5 21 6.5l-4 4M21 6.5H8a4 4 0 0 0-4 4v1M7 21.5 3 17.5l4-4M3 17.5h13a4 4 0 0 0 4-4v-1" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                <details class="tb-menu">
+                  <summary class="tb-btn tb-icon" title="More actions for this request" aria-label="More actions for this request">•••</summary>
+                  <div class="tb-menu-panel tb-menu-panel--left">
+                    <button type="button" class="tb-menu-item" id="detail-snippets">Export code…</button>
+                    <button type="button" class="tb-menu-item" id="detail-duplicate-rule">Duplicate as draft rule</button>
+                    <button type="button" class="tb-menu-item" id="detail-why">Why did the rule match?</button>
+                  </div>
+                </details>
+                <button type="button" class="tb-btn tb-icon" id="detail-close" title="Clear selection" aria-label="Clear selection">×</button>
+              </div>
             </div>
             <div class="inspector-tabs" role="tablist" aria-label="Inspector">
+              <button type="button" role="tab" data-inspector-tab="stack" aria-selected="false" hidden>Request / Response</button>
               <button type="button" role="tab" data-inspector-tab="overview" class="is-active" aria-selected="true">Overview</button>
               <button type="button" role="tab" data-inspector-tab="request" aria-selected="false">Request</button>
               <button type="button" role="tab" data-inspector-tab="response" aria-selected="false">Response</button>
-              <button type="button" role="tab" data-inspector-tab="json" aria-selected="false">JSON</button>
-              <button type="button" role="tab" data-inspector-tab="raw" aria-selected="false">Raw</button>
-            </div>
-            <div class="detail-actions">
-              <button type="button" class="btn btn--primary btn--small" id="detail-create-rule">Create rule from this response</button>
-              <button type="button" class="btn btn--secondary btn--small" id="detail-copy-url">Copy URL</button>
-              <button type="button" class="btn btn--secondary btn--small" id="detail-copy-curl">Copy as cURL</button>
-              <button type="button" class="btn btn--secondary btn--small" id="detail-replay">Replay request</button>
-              <button type="button" class="btn btn--secondary btn--small" id="detail-edit-replay">Edit &amp; replay…</button>
-              <button type="button" class="btn btn--secondary btn--small" id="detail-repeat">Repeat…</button>
-              <button type="button" class="btn btn--secondary btn--small" id="detail-snippets">Export code…</button>
-              <button type="button" class="btn btn--secondary btn--small" id="detail-duplicate-rule">Duplicate as draft rule</button>
-              <button type="button" class="btn btn--secondary btn--small" id="detail-why">Why did the rule match?</button>
+              <button type="button" role="tab" data-inspector-tab="summary" aria-selected="false">Summary</button>
             </div>
             <div id="detail-extra" aria-live="polite"></div>
             <div id="detail-content"></div>
@@ -1084,15 +1037,20 @@
       </section>
     </main>
     <footer class="status-bar" aria-label="Status">
+      <span id="sb-last" class="sb-last">Not connected</span>
+      <span class="sb-sep" aria-hidden="true">|</span>
+      <span id="sb-counts">0 requests</span>
+      <span class="sb-sep" aria-hidden="true">|</span>
+      <span id="traffic-meta" aria-live="polite"></span>
+      <span class="sb-spacer"></span>
       <span id="sb-connection">Not connected</span>
       <span class="sb-sep" aria-hidden="true">|</span>
       <span id="sb-mode">Pass-through</span>
       <span class="sb-sep" aria-hidden="true">|</span>
-      <span id="sb-counts">0 requests</span>
-      <span class="sb-spacer"></span>
-      <span id="sb-version">CDPInterceptor</span>
+      <button type="button" class="sb-toggle" id="sb-breakpoints" aria-pressed="false" title="Toggle breakpoints (pause every request)">Breakpoints off</button>
+      <span class="sb-sep" aria-hidden="true">|</span>
+      <span id="sb-live" class="sb-live is-live"><span class="rec-dot" aria-hidden="true"></span>Recording</span>
     </footer>
-  </div>
 </div>
 
 <!-- ======================= Connection wizard ======================= -->
@@ -1197,6 +1155,7 @@
   </div>
 </div>
 
+<div id="context-menu" class="context-menu" role="menu" hidden></div>
 <script src="app.js"></script>
 <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 </body>

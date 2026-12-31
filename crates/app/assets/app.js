@@ -180,10 +180,12 @@ const ui = {
   undoStack: [],            // snapshots of {rules, scenarios} before each edit
   servletDirty: false,
   // v0.3
-  trafficMode: "sequence",  // Charles switch: structure | sequence (exclusive)
+  trafficMode: "structure",  // Charles switch: structure | sequence (exclusive)
   trafficTimeline: false,   // timeline bars inside sequence mode
-  inspectorTab: "overview", // overview | request | response | json | raw
-  splitRatio: { structure: 32, sequence: 46 }, // left-pane % per mode
+  inspectorTab: "overview", // stack (structure leaf) | overview | request | response | summary
+  paneTabs: { request: "headers", response: "body" }, // stack sub-views
+  stackSplit: 50, // structure stack: request pane % of the stack
+  splitRatio: { structure: 33, sequence: 52 }, // structure: left-pane %; sequence: table height %
   flowExpr: "", flowMatches: null, flowMatchesFor: null, flowError: "",
   browserCatalog: null,     // {browsers, presets, throttle_presets} from /api/browsers
   browserCatalogLoading: false,
@@ -196,7 +198,13 @@ const ui = {
   composeTitle: "",
   // v0.4 home/connect
   editingDeviceId: "", packageData: null, installedApps: [],
-  tizenProfiles: null, initialViewDone: false
+  tizenProfiles: null, initialViewDone: false,
+  // Charles focused hosts + tree selection
+  selectedNode: null,        // {type:"host"|"folder"|"group", base, prefix, label}
+  selectionCleared: false,
+  focusedHosts: new Set(),   // base URLs, persisted in localStorage
+  focussedOnly: false,
+  treeOpen: new Set(), treeClosed: new Set()
 };
 
 const VIEW_TITLES = {
@@ -372,6 +380,7 @@ function connectEvents() {
 function showView(view) {
   if (!view || !VIEW_TITLES[view]) return;
   ui.view = view;
+  document.body.dataset.view = view;
   $$(".nav-item").forEach((btn) => {
     const active = btn.dataset.view === view;
     btn.classList.toggle("is-active", active);
@@ -396,9 +405,14 @@ function renderConnection() {
   if (ui.demoMode) {
     pillText.textContent = "Demo mode — no service";
   } else if (status === "connected") {
-    pillText.textContent = "Connected" +
-      (conn.label ? " · " + conn.label : (conn.platform ? " · " + (PLATFORM_LABELS[conn.platform] || conn.platform) : "")) +
-      (conn.target_label ? " · " + conn.target_label : "");
+    // Never name the built-in simulator in the UI chrome.
+    const clean = (v) => (/simulator/i.test(String(v || "")) ? "" : String(v || ""));
+    const label = clean(conn.label) ||
+      (conn.platform && conn.platform !== "simulator"
+        ? (PLATFORM_LABELS[conn.platform] || conn.platform) : "");
+    const target = clean(conn.target_label);
+    pillText.textContent = "Connected" + (label ? " · " + label : "") +
+      (target ? " · " + target : "");
   } else if (status === "connecting") {
     pillText.textContent = "Connecting…";
   } else if (status === "error") {
@@ -422,6 +436,7 @@ function renderConnection() {
   // Sidebar badges
   const setBadge = (id, count) => {
     const el = $(id);
+    if (!el) return;
     el.hidden = !count;
     el.textContent = count > 999 ? "999+" : String(count);
   };
@@ -1241,12 +1256,75 @@ function focusHostsList() {
     .map((h) => String(h).trim().toLowerCase()).filter(Boolean);
 }
 
+/* Charles Focused Hosts: base URLs (scheme://host) the user pinned.
+   Persisted locally and mirrored into tools.focus_hosts so the Tools
+   view and other clients see the same list. */
+function baseUrlOf(item) {
+  try { const u = new URL(item.url || ""); return u.protocol + "//" + u.host; }
+  catch (e) { return item.host ? "https://" + item.host : "(no host)"; }
+}
+function hostNameOfBase(base) {
+  try { return new URL(base).host.toLowerCase(); } catch (e) { return String(base).toLowerCase(); }
+}
+function isFocusedBase(base) {
+  if (ui.focusedHosts.has(base)) return true;
+  const host = hostNameOfBase(base);
+  return focusHostsList().some((f) => host === f || host.endsWith("." + f));
+}
+function saveFocusedHosts() {
+  try { localStorage.setItem("cdp-focused-hosts", JSON.stringify(Array.from(ui.focusedHosts))); } catch (e) {}
+}
+function toggleFocusHost(base) {
+  const host = hostNameOfBase(base);
+  const was = isFocusedBase(base);
+  if (was) ui.focusedHosts.delete(base); else ui.focusedHosts.add(base);
+  saveFocusedHosts();
+  // Mirror into tools.focus_hosts (hostnames), best effort.
+  const toolsHosts = new Set(focusHostsList());
+  if (was) { for (const f of Array.from(toolsHosts)) if (host === f || host.endsWith("." + f)) toolsHosts.delete(f); }
+  else toolsHosts.add(host);
+  postTools({ focus_hosts: Array.from(toolsHosts) }, null)
+    .catch(() => { /* local focus still applies offline */ });
+  if (!was) {
+    ui.selectedNode = { type: "host", base, prefix: "/", label: base };
+    ui.selectedTrafficId = null;
+    ui.selectionCleared = false;
+    ui.inspectorTab = "overview";
+    ui.detailSignature = "";
+  }
+  delete renderSignatures.traffic;
+  renderTraffic();
+  toast(was ? "Unfocused " + base : "Focused " + base);
+}
+function formatBytes(n) {
+  if (n == null || isNaN(n)) return "—";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / (1024 * 1024)).toFixed(2) + " MB";
+}
+function itemSize(item) {
+  return bodyBytes(item.response_body).length +
+    headersToText(item.response_headers).length;
+}
+function formatStart(startedAt) {
+  if (!startedAt) return "—";
+  const d = new Date(startedAt);
+  if (isNaN(d.getTime())) return String(startedAt);
+  const pad = (n, w) => String(n).padStart(w || 2, "0");
+  return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()) +
+    "." + pad(d.getMilliseconds(), 3);
+}
+function statusText(item) {
+  if (item.error) return "Failed";
+  if (item.status == null) return "Pending";
+  return "Complete";
+}
+
 function filteredTraffic() {
   const text = $("#traffic-filter").value.trim().toLowerCase();
   const method = $("#traffic-method").value;
   const statusFilter = $("#traffic-status").value;
   const flow = ($("#flow-filter") ? $("#flow-filter").value : "").trim();
-  const focus = focusHostsList();
   return state.traffic.filter((item) => {
     if (method && String(item.method || "").toUpperCase() !== method) return false;
     if (statusFilter === "error") {
@@ -1256,10 +1334,7 @@ function filteredTraffic() {
     } else if (statusFilter) {
       if (String(item.status || "").charAt(0) !== statusFilter) return false;
     }
-    if (focus.length) {
-      const host = (item.host || hostOf(item.url)).toLowerCase();
-      if (!focus.some((f) => host.includes(f))) return false;
-    }
+    if (ui.focussedOnly && !isFocusedBase(baseUrlOf(item))) return false;
     if (flow) {
       if (ui.flowMatches && ui.flowMatchesFor === flow) {
         if (!ui.flowMatches.has(String(item.id))) return false;
@@ -1287,7 +1362,10 @@ function renderTraffic() {
     "#" + ui.trafficMode + (ui.trafficTimeline ? "-timeline" : "") + "#" + ($("#flow-filter") ? $("#flow-filter").value : "") +
     "#" + (ui.flowMatchesFor || "") + ":" + (ui.flowMatches ? ui.flowMatches.size : -1) +
     "#" + focusHostsList().join(",") + "#" + JSON.stringify(state.saved_filters) +
-    "#" + ui.inspectorTab;
+    "#" + ui.inspectorTab + "#" + Array.from(ui.focusedHosts).sort().join(",") +
+    "#" + (ui.focussedOnly ? 1 : 0) + "#" + JSON.stringify(ui.selectedNode) +
+    "#" + Array.from(ui.treeOpen).sort().join(",") +
+    "#" + Array.from(ui.treeClosed).sort().join(",");
   if (unchanged("traffic", signature)) { renderTrafficDetail(); return; }
   const items = filteredTraffic().slice().reverse(); // newest first
   const body = $("#traffic-body");
@@ -1300,14 +1378,24 @@ function renderTraffic() {
   $("#traffic-meta").textContent = state.traffic.length === 0 ? "" :
     "Showing " + items.length + " of " + state.traffic.length + " requests" +
     (flowVal ? " · flow filter “" + flowVal + "”" : "") +
-    (focusHostsList().length ? " · focused on " + focusHostsList().join(", ") : "") +
-    (state.connection.status === "connected" ? " · live" : "");
+    (ui.focussedOnly ? " · focussed only" : "");
   const flowErr = $("#flow-error");
   if (flowErr) {
     flowErr.hidden = !ui.flowError;
     flowErr.textContent = ui.flowError ? "Filter problem: " + ui.flowError : "";
   }
 
+  const last = state.traffic[state.traffic.length - 1];
+  const sbLast = $("#sb-last");
+  if (sbLast) sbLast.textContent = last
+    ? String(last.method || "GET").toUpperCase() + " " + (last.url || "") +
+      (last.status != null ? "  " + last.status : last.error ? "  ERR" : "")
+    : ($("#connection-pill-text") ? $("#connection-pill-text").textContent : "");
+  if (!ui.selectedTrafficId && !ui.selectedNode && !ui.selectionCleared && items.length) {
+    const bases = Array.from(new Set(items.map(baseUrlOf))).sort();
+    const first = bases.find((b) => isFocusedBase(b)) || bases[0];
+    if (first) ui.selectedNode = { type: "host", base: first, prefix: "/", label: first };
+  }
   empty.hidden = items.length > 0;
   if (items.length === 0) {
     body.innerHTML = "";
@@ -1333,26 +1421,23 @@ function renderTraffic() {
     const host = item.host || hostOf(item.url);
     const path = item.path || pathOf(item.url);
     const ruleName = ruleNameByRef(item.matched_rule);
-    const action = item.action_taken ? (ACTION_LABELS[item.action_taken] || item.action_taken) : "";
+    const code = item.error ? "ERR" : (item.status == null ? "…" : String(item.status));
+    const family = item.error ? "error" : String(item.status || "pending").charAt(0);
     return '<tr class="traffic-row' + (sameId(item.id, ui.selectedTrafficId) ? " is-selected" : "") +
       '" tabindex="0" data-traffic-id="' + esc(item.id) + '" aria-label="' +
       esc(method + " " + (host + path) + (item.status ? ", status " + item.status : "")) + '">' +
-      '<td><button type="button" class="star-btn' + (item.marked ? " is-marked" : "") +
-      '" data-mark-id="' + esc(item.id) + '" aria-pressed="' + (item.marked ? "true" : "false") +
-      '" aria-label="' + (item.marked ? "Unstar" : "Star") + ' this request" title="Star / mark">' +
-      (item.marked ? "★" : "☆") + "</button></td>" +
-      '<td><span class="method-badge method-' + esc(method) + '">' + esc(method) + "</span></td>" +
-      "<td>" + statusBadge(item) + "</td>" +
-      '<td><span class="row-host">' + esc(host || "—") + '</span> <span class="row-path">' + esc(path) + "</span>" +
-      (item.error ? '<span class="row-error">' + esc(item.error) + "</span>" : "") +
-      (item.note ? '<span class="row-note">✎ ' + esc(item.note) + "</span>" : "") +
-      (item.target_label ? '<span class="row-target">' + esc(item.target_label) + "</span>" : "") + "</td>" +
-      "<td>" + esc(item.resource_type || "—") + "</td>" +
-      '<td class="num">' + esc(formatDuration(item.duration_ms)) + "</td>" +
-      "<td>" + (ruleName
-        ? '<span class="rule-chip" title="' + esc(action) + '">' + esc(ruleName) + "</span>"
-        : '<span class="no-rule">—</span>') + "</td>" +
-      "</tr>";
+      '<td class="col-code code-' + esc(family) + '">' + esc(code) + "</td>" +
+      '<td class="col-method method-' + esc(method) + '">' + esc(method) + "</td>" +
+      '<td class="col-host" title="' + esc(baseUrlOf(item)) + '">' + esc(host || "—") + "</td>" +
+      '<td class="col-path" title="' + esc(item.url || "") + '">' + esc(path) +
+      (item.marked ? ' <span class="row-star" title="Starred">★</span>' : "") +
+      (item.note ? ' <span class="row-note">✎ ' + esc(item.note) + "</span>" : "") + "</td>" +
+      '<td class="col-start">' + esc(formatStart(item.started_at)) + "</td>" +
+      '<td class="col-duration">' + esc(formatDuration(item.duration_ms)) + "</td>" +
+      '<td class="col-size">' + esc(formatBytes(itemSize(item))) + "</td>" +
+      '<td class="col-status"' + (ruleName ? ' title="Rule: ' + esc(ruleName) + '"' : "") + ">" +
+      esc(statusText(item)) + (ruleName ? ' <span class="row-rule">· ' + esc(ruleName) + "</span>" : "") +
+      "</td></tr>";
   }).join("");
 
   renderTrafficAlt(items);
@@ -1368,7 +1453,9 @@ function applyTrafficMode() {
   layout.dataset.mode = ui.trafficMode;
   layout.dataset.inspector = ui.inspectorTab;
   layout.style.setProperty("--traffic-left",
-    (ui.splitRatio[ui.trafficMode] || 40) + "%");
+    (ui.splitRatio.structure || 33) + "%");
+  layout.style.setProperty("--seq-top",
+    (ui.splitRatio.sequence || 52) + "%");
   const tree = $("#structure-pane");
   const seq = $("#sequence-pane");
   if (tree) tree.hidden = ui.trafficMode !== "structure";
@@ -1377,17 +1464,27 @@ function applyTrafficMode() {
     const active = b.dataset.trafficMode === ui.trafficMode;
     b.classList.toggle("is-active", active);
     b.setAttribute("aria-pressed", String(active));
-  });
-  $$("[data-inspector-tab]").forEach((b) => {
-    const active = b.dataset.inspectorTab === ui.inspectorTab;
-    b.classList.toggle("is-active", active);
     b.setAttribute("aria-selected", String(active));
   });
-  const detail = $("#traffic-detail");
-  const splitter = $("#traffic-splitter");
-  const hasDetail = detail && !detail.hidden;
-  layout.classList.toggle("has-detail", !!hasDetail);
-  if (splitter) splitter.hidden = !hasDetail;
+  const nodeSelected = !!ui.selectedNode && !ui.selectedTrafficId;
+  // Structure + request leaf: Request over Response stack replaces the
+  // Overview/Request/Response tab switching. Summary still swaps in.
+  const stackAvailable = ui.trafficMode === "structure" && !!ui.selectedTrafficId;
+  if (stackAvailable && ["overview", "request", "response"].includes(ui.inspectorTab)) {
+    ui.inspectorTab = "stack";
+  }
+  if (!stackAvailable && ui.inspectorTab === "stack") ui.inspectorTab = "overview";
+  layout.dataset.inspector = ui.inspectorTab;
+  $$("[data-inspector-tab]").forEach((b) => {
+    const tab = b.dataset.inspectorTab;
+    b.hidden = tab === "stack" ? !stackAvailable
+      : stackAvailable && tab !== "summary";
+    const active = tab === ui.inspectorTab;
+    b.classList.toggle("is-active", active);
+    b.setAttribute("aria-selected", String(active));
+    b.disabled = nodeSelected && tab !== "overview";
+  });
+  layout.classList.add("has-detail");
 }
 function setTrafficMode(mode) {
   if (mode !== "structure" && mode !== "sequence") return;
@@ -1396,52 +1493,158 @@ function setTrafficMode(mode) {
   delete renderSignatures.traffic;
   renderTraffic();
 }
+/* Charles structure tree: Focused hosts expanded at the top, the rest
+   under a collapsed "Other Hosts" node. Host -> path folders -> request
+   leaves labelled by their last path segment (+ query). */
+const GLYPH = {
+  host: '<svg class="tree-glyph glyph-host" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 12h18M12 3c2.7 2.6 4 5.7 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.7-4-9s1.3-6.4 4-9Z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  folder: '<svg class="tree-glyph glyph-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" fill="currentColor" opacity=".85"/></svg>',
+  file: '<svg class="tree-glyph glyph-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h8l4 4v16H6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 2v4h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>'
+};
+function treeIsOpen(key, defaultOpen) {
+  if (ui.treeClosed.has(key)) return false;
+  if (ui.treeOpen.has(key)) return true;
+  return defaultOpen;
+}
+function treeToggle(key, defaultOpen) {
+  if (treeIsOpen(key, defaultOpen)) { ui.treeClosed.add(key); ui.treeOpen.delete(key); }
+  else { ui.treeOpen.add(key); ui.treeClosed.delete(key); }
+  delete renderSignatures.traffic;
+  renderTraffic();
+}
+function leafLabel(item) {
+  const raw = item.path || pathOf(item.url) || "/";
+  const q = raw.indexOf("?");
+  const path = q >= 0 ? raw.slice(0, q) : raw;
+  const query = q >= 0 ? raw.slice(q) : "";
+  const segs = path.split("/").filter(Boolean);
+  const last = segs.length ? segs[segs.length - 1] + (path.endsWith("/") ? "/" : "") : "/";
+  return last + query;
+}
 function renderStructureTree() {
   const pane = $("#structure-pane");
   const tree = $("#structure-tree");
   if (!pane || !tree || ui.trafficMode !== "structure") return;
+  const scroll = tree.scrollTop;
   const items = filteredTraffic();
   if (items.length === 0) {
-    tree.innerHTML = '<p class="structure-empty">No traffic yet.</p>';
+    tree.innerHTML = '<p class="structure-empty">' +
+      (state.traffic.length ? "Nothing matches the filter." : "No traffic yet.") + "</p>";
     return;
   }
+  // base -> nested folder tree
   const hosts = new Map();
   for (const item of items) {
-    const host = item.host || hostOf(item.url) || "(no host)";
-    const path = (item.path || pathOf(item.url) || "/").split("?")[0];
-    const seg = "/" + (path.split("/").filter(Boolean)[0] || "");
-    if (!hosts.has(host)) hosts.set(host, { count: 0, segs: new Map() });
-    const h = hosts.get(host); h.count += 1;
-    if (!h.segs.has(seg)) h.segs.set(seg, { count: 0, paths: new Map() });
-    const g = h.segs.get(seg); g.count += 1;
-    if (!g.paths.has(path)) g.paths.set(path, []);
-    g.paths.get(path).push(item);
+    const base = baseUrlOf(item);
+    if (!hosts.has(base)) hosts.set(base, { base, items: [], root: { folders: new Map(), leaves: [] } });
+    const h = hosts.get(base);
+    h.items.push(item);
+    const path = ((item.path || pathOf(item.url) || "/").split("?")[0]) || "/";
+    const segs = path.split("/").filter(Boolean);
+    let node = h.root;
+    for (const seg of segs.slice(0, -1)) {
+      if (!node.folders.has(seg)) node.folders.set(seg, { folders: new Map(), leaves: [], count: 0 });
+      node = node.folders.get(seg);
+      node.count += 1;
+    }
+    node.leaves.push(item);
   }
-  const head = (label, count, cls) =>
-    '<span class="tree-node ' + cls + '"><span class="tree-label">' + esc(label) +
-    '</span><span class="tree-count">' + count + "</span></span>";
-  const leaf = (item) => {
-    const method = String(item.method || "GET").toUpperCase();
-    return '<button type="button" class="tree-leaf' +
-      (sameId(item.id, ui.selectedTrafficId) ? " is-selected" : "") +
-      '" data-traffic-id="' + esc(item.id) + '" title="' +
-      esc(method + " " + (item.url || "")) + '">' +
-      '<span class="method-badge method-' + esc(method) + '">' + esc(method) + "</span> " +
-      statusBadge(item) +
-      '<span class="tree-leaf-meta">' + esc(formatDuration(item.duration_ms)) + "</span></button>";
+  const bases = Array.from(hosts.keys()).sort();
+  const focused = bases.filter((b) => isFocusedBase(b));
+  const other = bases.filter((b) => !isFocusedBase(b));
+  const sel = ui.selectedNode;
+
+  const row = (opts) => {
+    const open = treeIsOpen(opts.key, opts.defaultOpen);
+    return '<div class="tree-row ' + opts.cls + (opts.selected ? " is-selected" : "") +
+      '" role="treeitem" tabindex="0" style="padding-left:' + (4 + opts.depth * 15) + 'px"' +
+      (opts.attrs || "") + ' title="' + esc(opts.title || opts.label) + '">' +
+      '<button type="button" class="tree-tri" data-tree-toggle="' + esc(opts.key) +
+      '" data-tree-default="' + (opts.defaultOpen ? "1" : "0") +
+      '" aria-label="' + (open ? "Collapse " : "Expand ") + esc(opts.label) + '">' +
+      (opts.hasChildren ? (open ? "▾" : "▸") : "") + "</button>" +
+      (opts.glyph || "") +
+      '<span class="tree-label">' + esc(opts.label) + "</span>" +
+      (opts.extra || "") +
+      (opts.count != null ? '<span class="tree-count">' + opts.count + "</span>" : "") +
+      "</div>";
   };
-  tree.innerHTML = Array.from(hosts.entries()).sort().map(([host, h]) =>
-    '<details class="tree-host" open><summary>' + head(host, h.count, "tree-node--host") +
-    "</summary>" +
-    Array.from(h.segs.entries()).sort().map(([seg, g]) =>
-      '<details class="tree-seg" open><summary>' +
-      head(seg === "/" ? "/ (root)" : seg, g.count, "tree-node--seg") + "</summary>" +
-      Array.from(g.paths.entries()).sort().map(([path, group]) =>
-        '<details class="tree-path" open><summary>' +
-        head(path, group.length, "tree-node--path") + "</summary>" +
-        '<div class="tree-leaves">' + group.map(leaf).join("") + "</div></details>").join("") +
-      "</details>").join("") +
-    "</details>").join("");
+  const leafRow = (item, depth) => {
+    const method = String(item.method || "GET").toUpperCase();
+    const family = item.error ? "error" : String(item.status || "pending").charAt(0);
+    const code = item.error ? "ERR" : (item.status == null ? "…" : String(item.status));
+    return '<div class="tree-row tree-leaf' +
+      (sameId(item.id, ui.selectedTrafficId) ? " is-selected" : "") +
+      '" role="treeitem" tabindex="0" data-traffic-id="' + esc(item.id) +
+      '" style="padding-left:' + (4 + depth * 15 + 15) + 'px" title="' +
+      esc(method + " " + (item.url || "") + (item.status ? " · " + item.status : "")) + '">' +
+      GLYPH.file +
+      '<span class="tree-label">' + esc(leafLabel(item)) + "</span>" +
+      (item.marked ? '<span class="row-star" title="Starred">★</span>' : "") +
+      '<span class="tree-leaf-meta"><span class="method-' + esc(method) + '">' + esc(method) +
+      '</span> <span class="code-' + esc(family) + '">' + esc(code) + "</span></span></div>";
+  };
+  const folderRows = (node, base, prefix, depth) => {
+    let html = "";
+    for (const seg of Array.from(node.folders.keys()).sort()) {
+      const child = node.folders.get(seg);
+      const childPrefix = prefix + seg + "/";
+      const key = "folder:" + base + childPrefix;
+      const open = treeIsOpen(key, true);
+      html += row({
+        key, depth, cls: "tree-folder", label: seg, glyph: GLYPH.folder,
+        count: child.count, hasChildren: true, defaultOpen: true,
+        selected: !!(sel && sel.type === "folder" && sel.base === base && sel.prefix === childPrefix),
+        attrs: ' data-node-type="folder" data-node-base="' + esc(base) +
+          '" data-node-prefix="' + esc(childPrefix) + '" data-node-label="' + esc(childPrefix) + '"'
+      });
+      if (open) html += folderRows(child, base, childPrefix, depth + 1);
+    }
+    for (const item of node.leaves) html += leafRow(item, depth);
+    return html;
+  };
+  const hostRows = (base, depth) => {
+    const h = hosts.get(base);
+    const isFoc = isFocusedBase(base);
+    const key = "host:" + base;
+    const open = treeIsOpen(key, isFoc);
+    let html = row({
+      key, depth, cls: "tree-host", label: base, glyph: GLYPH.host,
+      count: h.items.length, hasChildren: true, defaultOpen: isFoc,
+      selected: !!(sel && sel.type === "host" && sel.base === base),
+      attrs: ' data-node-type="host" data-node-base="' + esc(base) +
+        '" data-node-prefix="/" data-node-label="' + esc(base) + '"',
+      extra: '<button type="button" class="focus-star' + (isFoc ? " is-focused" : "") +
+        '" data-focus-host="' + esc(base) + '" aria-pressed="' + isFoc +
+        '" title="' + (isFoc ? "Unfocus host" : "Focus host") + '" aria-label="' +
+        (isFoc ? "Unfocus " : "Focus ") + esc(base) + '">' + (isFoc ? "★" : "☆") + "</button>"
+    });
+    if (open) html += folderRows(h.root, base, "/", depth + 1);
+    return html;
+  };
+  const groupRows = (label, groupBases, key, defaultOpen) => {
+    const count = groupBases.reduce((n, b) => n + hosts.get(b).items.length, 0);
+    let html = row({
+      key, depth: 0, cls: "tree-group", label, count, hasChildren: true, defaultOpen,
+      selected: !!(sel && sel.type === "group" && sel.label === label),
+      attrs: ' data-node-type="group" data-node-base="" data-node-prefix="/" data-node-label="' + esc(label) + '"'
+    });
+    if (treeIsOpen(key, defaultOpen)) {
+      for (const base of groupBases) html += hostRows(base, 1);
+    }
+    return html;
+  };
+
+  if (focused.length && other.length) {
+    tree.innerHTML =
+      groupRows("Focused", focused, "group:focused", true) +
+      groupRows("Other Hosts", other, "group:other", false);
+  } else if (focused.length) {
+    tree.innerHTML = groupRows("Focused", focused, "group:focused", true);
+  } else {
+    tree.innerHTML = bases.map((b) => hostRows(b, 0)).join("");
+  }
+  tree.scrollTop = scroll;
 }
 
 /* Structure (host > path tree) and Timeline (start + duration bars)
@@ -1507,66 +1710,285 @@ function bodyBlock(body, emptyText) {
   return '<pre class="body-block">' + esc(shown) + "</pre>";
 }
 
+function overviewTable(pairs) {
+  return '<table class="overview-table"><tbody>' + pairs
+    .filter(([, v]) => v !== "" && v != null)
+    .map(([k, v]) => '<tr><th scope="row">' + esc(k) + "</th><td>" + esc(v) + "</td></tr>")
+    .join("") + "</tbody></table>";
+}
+function aggregateOverview(items, headingPairs) {
+  const completed = items.filter((i) => i.status != null && !i.error).length;
+  const failed = items.filter((i) => i.error || (i.status != null && i.status >= 400)).length;
+  const pending = items.filter((i) => i.status == null && !i.error).length;
+  const durations = items.map((i) => Number(i.duration_ms)).filter((n) => !isNaN(n));
+  const starts = items.map((i) => Number(i.started_at)).filter((n) => n > 0);
+  const byMethod = {}, byStatus = {}, byPath = new Map();
+  for (const i of items) {
+    const m = String(i.method || "GET").toUpperCase();
+    byMethod[m] = (byMethod[m] || 0) + 1;
+    const st = i.error ? "ERR" : (i.status == null ? "pending" : String(i.status));
+    byStatus[st] = (byStatus[st] || 0) + 1;
+    const path = (i.path || pathOf(i.url) || "/").split("?")[0];
+    if (!byPath.has(path)) byPath.set(path, { count: 0, failed: 0 });
+    const e = byPath.get(path); e.count += 1;
+    if (i.error || (i.status != null && i.status >= 400)) e.failed += 1;
+  }
+  const breakdown = (obj) => Object.keys(obj).sort()
+    .map((k) => k + " × " + obj[k]).join(", ");
+  const pairs = headingPairs.concat([
+    ["Requests", String(items.length)],
+    ["Completed", String(completed)],
+    ["Failed", String(failed)],
+    ["Pending", pending ? String(pending) : ""],
+    ["Methods", breakdown(byMethod)],
+    ["Status codes", breakdown(byStatus)],
+    ["First request", starts.length ? formatStart(Math.min.apply(null, starts)) : ""],
+    ["Last request", starts.length ? formatStart(Math.max.apply(null, starts)) : ""],
+    ["Total duration", durations.length ? formatDuration(durations.reduce((a, b) => a + b, 0)) : ""],
+    ["Average duration", durations.length ? formatDuration(durations.reduce((a, b) => a + b, 0) / durations.length) : ""],
+    ["Request size", formatBytes(items.reduce((n, i) =>
+      n + bodyBytes(i.request_body).length + headersToText(i.request_headers).length, 0))],
+    ["Response size", formatBytes(items.reduce((n, i) => n + itemSize(i), 0))]
+  ]);
+  const topPaths = Array.from(byPath.entries())
+    .sort((a, b) => b[1].count - a[1].count).slice(0, 30);
+  return overviewTable(pairs) +
+    (topPaths.length
+      ? '<h3 class="insp-heading">Paths</h3><table class="overview-table paths-table"><tbody>' +
+        topPaths.map(([path, e]) =>
+          '<tr><th scope="row">' + esc(path) + "</th><td>" + e.count +
+          (e.failed ? ' <span class="code-error">(' + e.failed + " failed)</span>" : "") +
+          "</td></tr>").join("") + "</tbody></table>"
+      : "");
+}
+function nodeItems(node) {
+  const items = filteredTraffic();
+  if (!node) return [];
+  if (node.type === "group") {
+    return items.filter((i) => isFocusedBase(baseUrlOf(i)) === (node.label === "Focused"));
+  }
+  return items.filter((i) => baseUrlOf(i) === node.base &&
+    ((i.path || pathOf(i.url) || "/").split("?")[0]).startsWith(node.prefix || "/"));
+}
+
+/* Structure mode, request leaf: Request pane over Response pane, both
+   visible at once under a compact overview strip — no tab switching
+   between request and response, no white space. Summary swaps the stack. */
+function rawPanelHtml(item, kind) {
+  const body = kind === "request" ? item.request_body : item.response_body;
+  const emptyText = kind === "request" ? "No request body." : "No response body (yet).";
+  const rawText = typeof body === "string" ? body : (body == null ? "" : JSON.stringify(body));
+  if (!rawText) return '<p class="body-empty">' + esc(emptyText) + "</p>";
+  return "<p><strong>Raw</strong></p>" + bodyBlock(rawText, "") +
+    "<p><strong>Hex</strong> <span class=\"muted\">(" + bodyBytes(body).length + " bytes)</span></p>" +
+    '<pre class="body-block">' + esc(hexDump(body)) + "</pre>" +
+    "<p><strong>Base64</strong></p>" +
+    '<pre class="body-block">' + esc(base64Of(body).slice(0, 20000)) + "</pre>";
+}
+function jsonPanelHtml(item, kind) {
+  const body = kind === "request" ? item.request_body : item.response_body;
+  const emptyText = kind === "request" ? "No request body." : "No response body (yet).";
+  if (body == null || body === "") return '<p class="body-empty">' + esc(emptyText) + "</p>";
+  let obj = body;
+  if (typeof body === "string") {
+    try { obj = JSON.parse(body); }
+    catch (e) {
+      return '<p class="body-empty">Not JSON.</p>' + bodyBlock(body, emptyText);
+    }
+  }
+  return bodyBlock(JSON.stringify(obj, null, 2), emptyText);
+}
+function messagePaneHtml(item, kind, summaryHtml) {
+  const body = kind === "request" ? item.request_body : item.response_body;
+  const emptyText = kind === "request" ? "No request body." : "No response body (yet).";
+  const form = parseForm(item, kind, body);
+  const multipart = parseMultipart(item, kind, body);
+  const cookies = parseCookies(item, kind);
+  const graphql = kind === "request" ? parseGraphQL(body) : null;
+  const img = imageDataUrl(item, kind, body);
+  const tabs = [["headers", "Headers"], ["body", "Body"], ["json", "JSON"]];
+  if (form.length) tabs.push(["form", "Form"]);
+  if (multipart) tabs.push(["multipart", "Multipart"]);
+  if (cookies.length) tabs.push(["cookies", "Cookies"]);
+  if (graphql) tabs.push(["graphql", "GraphQL"]);
+  if (img) tabs.push(["image", "Image"]);
+  tabs.push(["raw", "Raw"]);
+  let active = ui.paneTabs[kind] || "headers";
+  if (!tabs.some(([id]) => id === active)) active = "headers";
+  const panel = (id, html) =>
+    '<div class="msg-panel" data-pane-panel="' + kind + ":" + id + '"' +
+    (id === active ? "" : " hidden") + ">" + html + "</div>";
+  let panels = panel("headers", headersTable(
+    kind === "request" ? item.request_headers : item.response_headers));
+  panels += panel("body", bodyBlock(body, emptyText));
+  panels += panel("json", jsonPanelHtml(item, kind));
+  if (form.length) panels += panel("form", kvTableHtml(form, "No form fields."));
+  if (multipart) panels += panel("multipart", kvTableHtml(multipart, "No parts."));
+  if (cookies.length) panels += panel("cookies", kvTableHtml(cookies, "No cookies."));
+  if (graphql) {
+    panels += panel("graphql", graphql.map((op) =>
+      '<p><strong>Operation:</strong> ' + esc(op.operation) + "</p>" +
+      bodyBlock(op.query, "No query text.") +
+      (op.variables ? "<p><strong>Variables</strong></p>" + bodyBlock(op.variables, "") : "")
+    ).join(""));
+  }
+  if (img) {
+    panels += panel("image", '<img class="content-image" alt="Image preview" src="' +
+      esc(img) + '">');
+  }
+  panels += panel("raw", rawPanelHtml(item, kind));
+  return '<section class="msg-pane msg-' + kind + '" data-msg-pane="' + kind +
+    '" aria-label="' + kind + '">' +
+    '<div class="msg-head"><span class="msg-label">' +
+    (kind === "request" ? "Request" : "Response") + "</span>" +
+    '<span class="msg-summary">' + summaryHtml + "</span>" +
+    '<span class="msg-tabs" role="tablist" aria-label="' + kind + ' view">' +
+    tabs.map(([id, label]) =>
+      '<button type="button" role="tab" data-pane-tab="' + kind + ":" + id +
+      '" aria-selected="' + (id === active ? "true" : "false") + '"' +
+      (id === active ? ' class="is-active"' : "") + ">" + esc(label) + "</button>").join("") +
+    "</span></div>" +
+    '<div class="msg-body">' + panels + "</div></section>";
+}
+function stackHtml(item, method, path, ruleName) {
+  const status = item.error ? "Failed"
+    : item.status == null ? "Pending" : item.status + " " + statusText(item);
+  const family = item.error ? "error" : String(item.status || "p").charAt(0);
+  const strip = [
+    ["Status", status],
+    ["Duration", formatDuration(item.duration_ms)],
+    ["Started", formatStart(item.started_at)],
+    ["Type", item.resource_type || ""],
+    ["Request", formatBytes(bodyBytes(item.request_body).length +
+      headersToText(item.request_headers).length)],
+    ["Response", formatBytes(itemSize(item))],
+    ["Rule", ruleName
+      ? ruleName + (item.action_taken ? " — " + (ACTION_LABELS[item.action_taken] || item.action_taken) : "")
+      : "None matched"],
+    ["Note", item.note || ""]
+  ].filter(([, v]) => v !== "" && v != null)
+    .map(([k, v]) => '<span class="strip-pair"><span class="strip-key">' + esc(k) +
+      '</span> ' + esc(v) + "</span>").join("");
+  const pct = Math.min(85, Math.max(15, ui.stackSplit || 50));
+  return '<div class="insp-sec insp-stack" id="insp-stack" style="grid-template-rows:auto minmax(0,' +
+    pct + 'fr) 5px minmax(0,' + (100 - pct) + 'fr)">' +
+    '<div class="overview-strip">' + strip +
+    '<button type="button" class="strip-star" id="detail-mark-strip" aria-pressed="' +
+    (item.marked ? "true" : "false") + '" title="Star this flow">' +
+    (item.marked ? "★" : "☆") + "</button></div>" +
+    messagePaneHtml(item, "request",
+      '<span class="method-' + esc(method) + '">' + esc(method) + "</span> " + esc(path)) +
+    '<div class="stack-splitter" id="stack-splitter" role="separator" ' +
+    'aria-label="Resize request and response panes" title="Drag to resize"></div>' +
+    messagePaneHtml(item, "response",
+      '<span class="code-' + esc(family) + '">' +
+      esc(item.error ? "ERR" : item.status == null ? "…" : item.status) + "</span> " +
+      esc(statusText(item)) +
+      (headerValue(item.response_headers, "content-type")
+        ? ' <span class="muted">' +
+          esc(headerValue(item.response_headers, "content-type").split(";")[0]) + "</span>"
+        : "")) +
+    "</div>";
+}
+
 function renderTrafficDetail() {
   const panel = $("#traffic-detail");
   const item = state.traffic.find((t) => sameId(t.id, ui.selectedTrafficId));
-  if (!item) { panel.hidden = true; ui.detailSignature = ""; applyTrafficMode(); return; }
-
-  // Avoid resetting the panel's scroll on every live push.
-  const signature = JSON.stringify(item);
-  if (signature === ui.detailSignature && !panel.hidden) return;
+  const node = !item ? ui.selectedNode : null;
+  const signature = JSON.stringify(item || null) + "#" + JSON.stringify(node) +
+    "#" + (node ? nodeItems(node).length + ":" +
+      nodeItems(node).map((i) => i.id + "/" + i.status).join(",") : "") +
+    "#" + Array.from(ui.focusedHosts).sort().join(",") + "#" + ui.inspectorTab +
+    "#" + ui.paneTabs.request + "/" + ui.paneTabs.response;
+  if (signature === ui.detailSignature) { applyTrafficMode(); return; }
   ui.detailSignature = signature;
-
   panel.hidden = false;
-  $("#detail-title").textContent =
-    String(item.method || "GET").toUpperCase() + " request" +
-    (item.status ? " · " + item.status : "");
-  $("#detail-url").textContent = item.url || "";
-
-  const ruleName = ruleNameByRef(item.matched_rule);
-  const matchedRule = state.rules.find((r) =>
-    sameId(r.id, item.matched_rule) || r.name === item.matched_rule);
-  const stage = item.stage || (matchedRule ? ACTION_STAGES[(matchedRule.action || {}).type] : null);
   $("#detail-extra").innerHTML =
-    (ui.detailExtraFor != null && sameId(ui.detailExtraFor, item.id)) ? ui.detailExtra : "";
-  const rawText = (body) => typeof body === "string" ? body
-    : (body == null ? "" : JSON.stringify(body, null, 2));
-  const copyBtn = (kind, label) =>
-    '<button type="button" class="btn btn--secondary btn--small copy-btn" data-copy-body="' +
-    kind + '">Copy ' + label + "</button>";
+    (item && ui.detailExtraFor != null && sameId(ui.detailExtraFor, item.id)) ? ui.detailExtra : "";
+
+  if (!item && !node) {
+    $("#detail-title").textContent = "No selection";
+    $("#detail-url").textContent = "";
+    $("#detail-content").innerHTML =
+      '<div class="insp-sec insp-overview"><p class="body-empty">' +
+      (state.traffic.length
+        ? "Select a host or a request."
+        : "No traffic captured yet. Connect a device, then use the app.") +
+      "</p></div>";
+    applyTrafficMode();
+    return;
+  }
+  if (node) {
+    const items = nodeItems(node);
+    const isHost = node.type === "host";
+    $("#detail-title").textContent = node.type === "folder"
+      ? node.base + node.prefix : node.label;
+    $("#detail-url").textContent = isHost ? node.base + "/" : "";
+    const pairs = node.type === "group"
+      ? [["Group", node.label],
+         ["Hosts", String(new Set(items.map(baseUrlOf)).size)]]
+      : [["Host", hostNameOfBase(node.base)],
+         ["Base URL", node.base],
+         ["Path", node.prefix || "/"],
+         ["Focused", isFocusedBase(node.base) ? "Yes" : "No"]];
+    $("#detail-content").innerHTML =
+      '<div class="insp-sec insp-overview">' + aggregateOverview(items, pairs) +
+      (isHost
+        ? '<p class="insp-actions"><button type="button" class="btn btn--secondary btn--small" data-focus-host="' +
+          esc(node.base) + '">' + (isFocusedBase(node.base) ? "★ Unfocus host" : "☆ Focus host") +
+          "</button></p>"
+        : "") +
+      "</div>";
+    applyTrafficMode();
+    return;
+  }
+
+  const method = String(item.method || "GET").toUpperCase();
+  const path = item.path || pathOf(item.url);
+  $("#detail-title").textContent = method + " " + path +
+    (item.status != null ? "  ·  " + item.status : item.error ? "  ·  ERR" : "");
+  $("#detail-url").textContent = item.url || "";
+  const ruleName = ruleNameByRef(item.matched_rule);
+  let scheme = "", query = "";
+  try { const u = new URL(item.url || ""); scheme = u.protocol.replace(":", ""); query = u.search.replace(/^\?/, ""); } catch (e) {}
+  const overview = overviewTable([
+    ["URL", item.url || ""],
+    ["Method", method],
+    ["Status", item.error ? "Failed — " + item.error
+      : item.status == null ? "Pending" : item.status + " " + statusText(item)],
+    ["Protocol", scheme],
+    ["Host", item.host || hostOf(item.url)],
+    ["Path", path.split("?")[0]],
+    ["Query", query],
+    ["Started", formatStart(item.started_at)],
+    ["Duration", formatDuration(item.duration_ms)],
+    ["Type", item.resource_type || ""],
+    ["Request size", formatBytes(bodyBytes(item.request_body).length +
+      headersToText(item.request_headers).length)],
+    ["Response size", formatBytes(itemSize(item))],
+    ["Rule", ruleName
+      ? ruleName + (item.action_taken ? " — " + (ACTION_LABELS[item.action_taken] || item.action_taken) : "")
+      : "None matched"],
+    ["Tab / target", /simulator/i.test(item.target_label || "") ? "" : (item.target_label || "")],
+    ["Note", item.note || ""]
+  ]);
+  const hostItems = state.traffic.filter((i) => baseUrlOf(i) === baseUrlOf(item));
   $("#detail-content").innerHTML =
-    '<div class="detail-section insp-sec insp-overview"><h3>Summary</h3>' +
-    '<p class="detail-badges">' +
-    (stage && STAGE_BADGES[stage] ? STAGE_BADGES[stage] : "") +
-    (item.action_taken ? ' <span class="action-chip">' +
-      esc(ACTION_LABELS[item.action_taken] || item.action_taken) + "</span>" : "") +
-    (matchedRule && matchedRule.mode && matchedRule.mode !== "auto"
-      ? ' <span class="mode-chip">' + esc(MODE_LABELS[matchedRule.mode]) + "</span>" : "") +
-    '</p><dl class="kv">' +
-    "<dt>Started</dt><dd>" + esc(formatTime(item.started_at) || "—") + "</dd>" +
-    "<dt>Type</dt><dd>" + esc(item.resource_type || "—") + "</dd>" +
-    "<dt>Duration</dt><dd>" + esc(formatDuration(item.duration_ms)) + "</dd>" +
-    (item.target_label ? "<dt>Tab / target</dt><dd>" + esc(item.target_label) + "</dd>" : "") +
-    "<dt>Rule</dt><dd>" + (ruleName
-      ? esc(ruleName) + (item.action_taken ? " — " + esc(ACTION_LABELS[item.action_taken] || item.action_taken) : "")
-      : "None matched") + "</dd>" +
-    (item.error ? "<dt>Error</dt><dd>" + esc(item.error) + "</dd>" : "") +
-    "</dl></div>" +
-    annotateHtml(item) +
-    '<div class="detail-section insp-sec insp-request"><h3>Request headers</h3>' + headersTable(item.request_headers) + "</div>" +
-    '<div class="detail-section insp-sec insp-request"><h3>Request body</h3>' + contentViewerHtml(item, "request") + "</div>" +
-    '<div class="detail-section insp-sec insp-response"><h3>Response headers</h3>' + headersTable(item.response_headers) + "</div>" +
-    '<div class="detail-section insp-sec insp-response"><h3>Response body</h3>' + contentViewerHtml(item, "response") + "</div>" +
-    '<div class="detail-section insp-sec insp-json"><h3>Request JSON</h3>' + copyBtn("request", "request body") +
-      bodyBlock(item.request_body, "No request body.") + "</div>" +
-    '<div class="detail-section insp-sec insp-json"><h3>Response JSON</h3>' + copyBtn("response", "response body") +
-      bodyBlock(item.response_body, "No response body (yet).") + "</div>" +
-    '<div class="detail-section insp-sec insp-raw"><h3>Raw request</h3>' + copyBtn("request", "request body") +
-      bodyBlock(rawText(item.request_body), "No request body.") + "</div>" +
-    '<div class="detail-section insp-sec insp-raw"><h3>Raw response</h3>' + copyBtn("response", "response body") +
-      bodyBlock(rawText(item.response_body), "No response body (yet).") + "</div>" +
-    '<div class="insp-sec insp-overview">' + schemaValidatorHtml(item) +
-    trafficDiffHtml(item) + "</div>";
+    stackHtml(item, method, path, ruleName) +
+    '<div class="insp-sec insp-overview">' + overview + "</div>" +
+    '<div class="insp-sec insp-request"><h3 class="insp-heading">Request headers</h3>' +
+      headersTable(item.request_headers) +
+      '<h3 class="insp-heading">Request body</h3>' + contentViewerHtml(item, "request") + "</div>" +
+    '<div class="insp-sec insp-response"><h3 class="insp-heading">Response headers</h3>' +
+      headersTable(item.response_headers) +
+      '<h3 class="insp-heading">Response body</h3>' + contentViewerHtml(item, "response") + "</div>" +
+    '<div class="insp-sec insp-summary"><h3 class="insp-heading">Overview</h3>' +
+      overview + annotateHtml(item) +
+      '<h3 class="insp-heading">This host — ' +
+      esc(baseUrlOf(item)) + "</h3>" +
+      aggregateOverview(hostItems, [["Host", hostNameOfBase(baseUrlOf(item))],
+        ["Focused", isFocusedBase(baseUrlOf(item)) ? "Yes" : "No"]]) +
+      schemaValidatorHtml(item) + trafficDiffHtml(item) + "</div>";
   applyTrafficMode();
 }
 
@@ -1574,7 +1996,7 @@ function renderTrafficDetail() {
 /* ------------------ Detail: annotate, content viewers, schema ------------------ */
 
 function annotateHtml(item) {
-  return '<div class="detail-section annotate-box insp-sec insp-overview"><h3>Star &amp; note</h3>' +
+  return '<details class="detail-section annotate-box insp-sec insp-overview"><summary>Star &amp; note</summary>' +
     '<div class="stack-actions stack-actions--row">' +
     '<button type="button" class="btn btn--secondary btn--small" id="detail-mark" aria-pressed="' +
     (item.marked ? "true" : "false") + '">' + (item.marked ? "★ Starred" : "☆ Star this flow") + "</button></div>" +
@@ -1583,7 +2005,7 @@ function annotateHtml(item) {
       ui.noteDraftFor != null && sameId(ui.noteDraftFor, item.id) && ui.noteDraft != null
         ? ui.noteDraft : (item.note || "")) +
     '" placeholder="e.g. the call that breaks after login" autocomplete="off"></div>' +
-    '<button type="button" class="btn btn--secondary btn--small" id="detail-note-save">Save note</button></div>';
+    '<button type="button" class="btn btn--secondary btn--small" id="detail-note-save">Save note</button></details>';
 }
 
 function headerValue(headers, name) {
@@ -1781,13 +2203,13 @@ function contentViewerHtml(item, kind) {
 }
 
 function schemaValidatorHtml(item) {
-  return '<div class="detail-section"><h3>Validate response against a JSON Schema</h3>' +
+  return '<details class="detail-section"><summary>Validate response against a JSON Schema</summary>' +
     '<div class="field"><label for="schema-input">JSON Schema</label>' +
     '<textarea id="schema-input" rows="5" spellcheck="false" ' +
     'placeholder=\'{"type":"object","required":["id"]}\'>' + esc(ui.schemaText) + "</textarea></div>" +
     '<div class="stack-actions stack-actions--row">' +
     '<button type="button" class="btn btn--secondary btn--small" id="schema-validate">Validate response body</button>' +
-    '<span id="schema-result" aria-live="polite"></span></div></div>';
+    '<span id="schema-result" aria-live="polite"></span></div></details>';
 }
 
 /* Original vs modified, when the backend recorded both copies.
@@ -1894,8 +2316,92 @@ async function whyRuleMatched() {
 function selectTraffic(id) {
   if (!sameId(id, ui.selectedTrafficId)) { ui.detailExtra = ""; ui.detailExtraFor = null; }
   ui.selectedTrafficId = id;
+  ui.selectedNode = null;
+  ui.selectionCleared = false;
   ui.detailSignature = "";
   renderTraffic();
+}
+function selectNode(node) {
+  ui.selectedNode = node;
+  ui.selectedTrafficId = null;
+  ui.selectionCleared = false;
+  ui.inspectorTab = "overview";
+  ui.detailSignature = "";
+  delete renderSignatures.traffic;
+  renderTraffic();
+}
+function clearSelection() {
+  ui.selectedTrafficId = null;
+  ui.selectedNode = null;
+  ui.selectionCleared = true;
+  ui.detailSignature = "";
+  delete renderSignatures.traffic;
+  renderTraffic();
+}
+
+/* Charles right-click menu for hosts, tree leaves and sequence rows. */
+function closeContextMenu() { const m = $("#context-menu"); if (m) m.hidden = true; }
+function openContextMenu(x, y, items) {
+  const menu = $("#context-menu");
+  if (!menu) return;
+  menu.innerHTML = items.map((it) => it === "-"
+    ? '<div class="ctx-sep" role="separator"></div>'
+    : '<button type="button" class="ctx-item" role="menuitem" data-ctx="' + esc(it.id) + '"' +
+      (it.arg != null ? ' data-ctx-arg="' + esc(it.arg) + '"' : "") + ">" +
+      esc(it.label) + "</button>").join("");
+  menu.hidden = false;
+  menu.style.left = Math.min(x, window.innerWidth - menu.offsetWidth - 8) + "px";
+  menu.style.top = Math.min(y, window.innerHeight - menu.offsetHeight - 8) + "px";
+  const first = menu.querySelector(".ctx-item");
+  if (first) first.focus();
+}
+function hostContextItems(base) {
+  return [
+    { id: "focus", arg: base, label: isFocusedBase(base) ? "Unfocus Host" : "Focus Host" },
+    "-",
+    { id: "copy-host", arg: base, label: "Copy Base URL" },
+    { id: "rule-host", arg: base, label: "Create Rule for Host…" }
+  ];
+}
+function trafficContextItems(item) {
+  const base = baseUrlOf(item);
+  return [
+    { id: "focus", arg: base, label: isFocusedBase(base) ? "Unfocus Host" : "Focus Host" },
+    "-",
+    { id: "rule", label: "Create Rule…" },
+    { id: "copy-url", label: "Copy URL" },
+    { id: "copy-curl", label: "Copy cURL" },
+    "-",
+    { id: "replay", label: "Repeat" },
+    { id: "repeat", label: "Repeat…" },
+    { id: "compose", label: "Compose…" },
+    "-",
+    { id: "star", label: item.marked ? "Unstar" : "Star" },
+    { id: "snippets", label: "Export Code…" }
+  ];
+}
+async function runContextAction(id, arg) {
+  closeContextMenu();
+  const item = state.traffic.find((t) => sameId(t.id, ui.selectedTrafficId));
+  if (id === "focus") { toggleFocusHost(arg); return; }
+  if (id === "copy-host") { copyText(arg, "Base URL"); return; }
+  if (id === "rule-host") {
+    const draft = blankRule();
+    draft.name = "Rule for " + hostNameOfBase(arg);
+    draft.match.host_contains = hostNameOfBase(arg);
+    showView("rules");
+    openRuleEditor(null, draft);
+    return;
+  }
+  if (!item) return;
+  if (id === "rule") createRuleFromTraffic();
+  else if (id === "copy-url") copyText(item.url || "", "URL");
+  else if (id === "copy-curl") copyText(trafficAsCurl(item), "cURL command");
+  else if (id === "replay") replayTraffic();
+  else if (id === "repeat") composeFromTraffic(true);
+  else if (id === "compose") composeFromTraffic(false);
+  else if (id === "star") annotateTraffic(item.id, !item.marked, item.note || "");
+  else if (id === "snippets") exportSnippets();
 }
 
 /** Turn a captured response into a ready-to-edit replace_response rule. */
@@ -4896,9 +5402,57 @@ function bindEvents() {
       selectTraffic(row.dataset.trafficId);
     }
   });
-  $("#detail-close").addEventListener("click", () => {
-    ui.selectedTrafficId = null;
+  $("#detail-close").addEventListener("click", clearSelection);
+  const toolbarRepeat = $("#toolbar-repeat");
+  if (toolbarRepeat) toolbarRepeat.addEventListener("click", () => {
+    if (ui.selectedTrafficId) composeFromTraffic(true);
+    else toast("Select a request first, then repeat it.");
+  });
+  const sbBp = $("#sb-breakpoints");
+  if (sbBp) sbBp.addEventListener("click", () => $("#pause-all-btn").click());
+  const focussedOnly = $("#focussed-only");
+  if (focussedOnly) focussedOnly.addEventListener("change", () => {
+    ui.focussedOnly = focussedOnly.checked;
+    try { localStorage.setItem("cdp-focussed-only", ui.focussedOnly ? "1" : "0"); } catch (e) {}
+    delete renderSignatures.traffic;
     renderTraffic();
+  });
+  // Context menu: dispatch + dismiss
+  const ctxMenu = $("#context-menu");
+  if (ctxMenu) ctxMenu.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-ctx]");
+    if (btn) runContextAction(btn.dataset.ctx, btn.dataset.ctxArg);
+  });
+  document.addEventListener("click", (event) => {
+    if (ctxMenu && !ctxMenu.hidden && !ctxMenu.contains(event.target)) closeContextMenu();
+  });
+  const trafficContext = (event) => {
+    const leaf = event.target.closest("[data-traffic-id]");
+    const nodeRow = event.target.closest("[data-node-type]");
+    if (leaf) {
+      event.preventDefault();
+      selectTraffic(leaf.dataset.trafficId);
+      const item = state.traffic.find((t) => sameId(t.id, leaf.dataset.trafficId));
+      if (item) openContextMenu(event.clientX, event.clientY, trafficContextItems(item));
+    } else if (nodeRow && nodeRow.dataset.nodeBase) {
+      event.preventDefault();
+      selectNode({ type: nodeRow.dataset.nodeType, base: nodeRow.dataset.nodeBase,
+        prefix: nodeRow.dataset.nodePrefix || "/", label: nodeRow.dataset.nodeLabel || nodeRow.dataset.nodeBase });
+      openContextMenu(event.clientX, event.clientY, hostContextItems(nodeRow.dataset.nodeBase));
+    }
+  };
+  $("#structure-tree").addEventListener("contextmenu", trafficContext);
+  $("#traffic-body").addEventListener("contextmenu", trafficContext);
+  $("#traffic-detail").addEventListener("contextmenu", (event) => {
+    if (event.target.closest("input, textarea, select")) return;
+    const item = state.traffic.find((t) => sameId(t.id, ui.selectedTrafficId));
+    if (item) {
+      event.preventDefault();
+      openContextMenu(event.clientX, event.clientY, trafficContextItems(item));
+    } else if (ui.selectedNode && ui.selectedNode.base) {
+      event.preventDefault();
+      openContextMenu(event.clientX, event.clientY, hostContextItems(ui.selectedNode.base));
+    }
   });
   $("#detail-create-rule").addEventListener("click", createRuleFromTraffic);
   $("#detail-copy-url").addEventListener("click", async () => {
@@ -5170,15 +5724,44 @@ function bindEvents() {
     try { await navigator.clipboard.writeText(text || ""); toast("Copied."); }
     catch (e) { toast("Copy failed: " + e.message, "error"); }
   });
+  $("#traffic-detail").addEventListener("pointerdown", (event) => {
+    if (!event.target.closest("#stack-splitter")) return;
+    event.preventDefault();
+    const stack = $("#insp-stack");
+    if (!stack) return;
+    const rect = stack.getBoundingClientRect();
+    const strip = stack.querySelector(".overview-strip");
+    const stripH = strip ? strip.offsetHeight : 0;
+    const move = (ev) => {
+      const pct = Math.min(85, Math.max(15,
+        ((ev.clientY - rect.top - stripH) / Math.max(1, rect.height - stripH - 5)) * 100));
+      ui.stackSplit = Math.round(pct);
+      stack.style.gridTemplateRows =
+        "auto minmax(0," + pct + "fr) 5px minmax(0," + (100 - pct) + "fr)";
+    };
+    const up = () => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", up);
+      try { localStorage.setItem("cdp-stack-split", String(ui.stackSplit)); } catch (e) {}
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", up);
+  });
   const splitter = $("#traffic-splitter");
   if (splitter) splitter.addEventListener("pointerdown", (event) => {
     event.preventDefault();
     const layout = $("#traffic-layout");
     const rect = layout.getBoundingClientRect();
     const move = (ev) => {
-      const pct = Math.min(75, Math.max(18, ((ev.clientX - rect.left) / rect.width) * 100));
-      ui.splitRatio[ui.trafficMode] = Math.round(pct);
-      layout.style.setProperty("--traffic-left", pct + "%");
+      if (ui.trafficMode === "sequence") {
+        const pct = Math.min(80, Math.max(15, ((ev.clientY - rect.top) / rect.height) * 100));
+        ui.splitRatio.sequence = Math.round(pct);
+        layout.style.setProperty("--seq-top", pct + "%");
+      } else {
+        const pct = Math.min(70, Math.max(15, ((ev.clientX - rect.left) / rect.width) * 100));
+        ui.splitRatio.structure = Math.round(pct);
+        layout.style.setProperty("--traffic-left", pct + "%");
+      }
     };
     const up = () => {
       document.removeEventListener("pointermove", move);
@@ -5201,17 +5784,51 @@ function bindEvents() {
   });
   const structureTree = $("#structure-tree");
   if (structureTree) structureTree.addEventListener("click", (event) => {
+    const tri = event.target.closest("[data-tree-toggle]");
+    if (tri) { treeToggle(tri.dataset.treeToggle, tri.dataset.treeDefault === "1"); return; }
+    const star = event.target.closest("[data-focus-host]");
+    if (star) { toggleFocusHost(star.dataset.focusHost); return; }
     const leaf = event.target.closest("[data-traffic-id]");
-    if (leaf) selectTraffic(leaf.dataset.trafficId);
+    if (leaf) { selectTraffic(leaf.dataset.trafficId); return; }
+    const nodeRow = event.target.closest("[data-node-type]");
+    if (nodeRow) selectNode({ type: nodeRow.dataset.nodeType,
+      base: nodeRow.dataset.nodeBase, prefix: nodeRow.dataset.nodePrefix || "/",
+      label: nodeRow.dataset.nodeLabel || nodeRow.dataset.nodeBase });
+  });
+  if (structureTree) structureTree.addEventListener("dblclick", (event) => {
+    const nodeRow = event.target.closest("[data-node-type]");
+    if (!nodeRow) return;
+    const tri = nodeRow.querySelector("[data-tree-toggle]");
+    if (tri) treeToggle(tri.dataset.treeToggle, tri.dataset.treeDefault === "1");
+  });
+  if (structureTree) structureTree.addEventListener("keydown", (event) => {
+    const rowEl = event.target.closest(".tree-row");
+    if (!rowEl || (event.key !== "Enter" && event.key !== " ")) return;
+    if (event.target.closest("button")) return;
+    event.preventDefault();
+    rowEl.click();
+  });
+  $("#traffic-detail").addEventListener("click", (event) => {
+    const star = event.target.closest("[data-focus-host]");
+    if (star) toggleFocusHost(star.dataset.focusHost);
   });
   const structureClear = $("#structure-clear");
   if (structureClear) structureClear.addEventListener("click", () => {
     $("#traffic-filter").value = "";
+    $("#traffic-method").value = "";
+    $("#traffic-status").value = "";
+    ui.focussedOnly = false;
+    const foc = $("#focussed-only");
+    if (foc) foc.checked = false;
+    try { localStorage.setItem("cdp-focussed-only", "0"); } catch (e) {}
     delete renderSignatures.traffic;
     renderTraffic();
   });
   const applyFocusHosts = async () => {
     const hosts = $("#focus-hosts").value.split(",").map((x) => x.trim()).filter(Boolean);
+    ui.focusedHosts = new Set(state.traffic.map(baseUrlOf)
+      .filter((b) => hosts.some((h) => hostNameOfBase(b) === h.toLowerCase())));
+    saveFocusedHosts();
     try {
       await postTools({ focus_hosts: hosts },
         hosts.length ? "Focused on " + hosts.join(", ") + "." : "Focus cleared — showing all hosts.");
@@ -5250,8 +5867,31 @@ function bindEvents() {
   $("#detail-snippets").addEventListener("click", exportSnippets);
   $("#detail-duplicate-rule").addEventListener("click", createRuleFromTraffic);
 
-  // Detail panel delegation: content tabs, star/note, schema, snippet copy.
+  // Detail panel delegation: stack pane tabs, content tabs, star/note, schema.
   $("#traffic-detail").addEventListener("click", (event) => {
+    const paneTab = event.target.closest("[data-pane-tab]");
+    if (paneTab) {
+      const [kind, id] = paneTab.dataset.paneTab.split(":");
+      ui.paneTabs[kind] = id;
+      $$("[data-pane-tab]", $("#traffic-detail")).forEach((b) => {
+        if (b.dataset.paneTab.startsWith(kind + ":")) {
+          const active = b === paneTab;
+          b.classList.toggle("is-active", active);
+          b.setAttribute("aria-selected", String(active));
+        }
+      });
+      $$("[data-pane-panel]", $("#traffic-detail")).forEach((panelEl) => {
+        if (panelEl.dataset.panePanel.startsWith(kind + ":")) {
+          panelEl.hidden = panelEl.dataset.panePanel !== kind + ":" + id;
+        }
+      });
+      return;
+    }
+    if (event.target.closest("#detail-mark-strip")) {
+      const item = state.traffic.find((t) => sameId(t.id, ui.selectedTrafficId));
+      if (item) annotateTraffic(item.id, !item.marked, item.note || "");
+      return;
+    }
     const tab = event.target.closest("[data-content-tab]");
     if (tab) {
       const [kind, id] = tab.dataset.contentTab.split(":");
@@ -5440,9 +6080,10 @@ function bindEvents() {
       event.preventDefault();
       setTrafficMode(ui.trafficMode === "structure" ? "sequence" : "structure");
     } else if (event.key === "Escape") {
-      if (!$("#compose-backdrop").hidden) closeCompose();
+      if (!$("#context-menu").hidden) closeContextMenu();
+      else if (!$("#compose-backdrop").hidden) closeCompose();
       else if (!$("#wizard-backdrop").hidden) closeWizard();
-      else if (ui.selectedTrafficId) { ui.selectedTrafficId = null; renderTraffic(); }
+      else if (ui.selectedTrafficId || ui.selectedNode) clearSelection();
     }
   });
 }
@@ -5460,6 +6101,13 @@ function init() {
     if (mode === "structure" || mode === "sequence") ui.trafficMode = mode;
     const ratio = JSON.parse(localStorage.getItem("cdp-split-ratio") || "null");
     if (ratio && ratio.structure && ratio.sequence) ui.splitRatio = ratio;
+    const stackSplit = Number(localStorage.getItem("cdp-stack-split"));
+    if (stackSplit >= 15 && stackSplit <= 85) ui.stackSplit = stackSplit;
+    const focused = JSON.parse(localStorage.getItem("cdp-focused-hosts") || "[]");
+    if (Array.isArray(focused)) ui.focusedHosts = new Set(focused.filter((x) => typeof x === "string"));
+    ui.focussedOnly = localStorage.getItem("cdp-focussed-only") === "1";
+    const foc = document.querySelector("#focussed-only");
+    if (foc) foc.checked = ui.focussedOnly;
   } catch (e) { /* storage unavailable */ }
   bindEvents();
   showView("home");
@@ -5502,7 +6150,8 @@ document.addEventListener("DOMContentLoaded", init);
       try {
         await api("/api/breakpoints", { method: "POST", body: { request: on, response: false } });
         pauseBtn.setAttribute("aria-pressed", String(on));
-        pauseBtn.textContent = on ? "Resume all" : "Pause all";
+        pauseBtn.classList.toggle("is-on", on);
+        pauseBtn.title = on ? "Breakpoints on — click to resume all" : "Breakpoints — pause every request";
         window.cdpToast(on ? "Pausing every request — watch Breakpoints" : "Requests flowing again");
         fetchState();
       } catch (e) { window.cdpToast("Could not change pause-all: " + e.message, true); }
@@ -5511,32 +6160,50 @@ document.addEventListener("DOMContentLoaded", init);
     if (tail) tail.addEventListener("click", () => {
       const on = tail.getAttribute("aria-pressed") !== "true";
       tail.setAttribute("aria-pressed", String(on));
-      tail.textContent = on ? "Live tail" : "Live tail off";
+      tail.title = on ? "Recording — live tail on" : "Recording paused";
       window.__cdpLiveTail = on;
     });
     window.__cdpLiveTail = true;
+    document.addEventListener("click", (event) => {
+      $$("details.tb-menu[open]").forEach((menu) => {
+        if (!menu.contains(event.target) ||
+            event.target.closest(".tb-menu-item")) menu.removeAttribute("open");
+      });
+    });
     setInterval(() => {
-      const pill = document.querySelector("#mode-pill-text");
-      if (!pill || typeof state === "undefined") return;
+      if (typeof state === "undefined") return;
       const mode = (state.interception && state.interception.mode) || "none";
       const paused = (state.paused || []).length;
-      pill.textContent = paused ? paused + " paused" :
+      const modeText = paused ? paused + " paused" :
         mode === "fetch" ? "Intercepting · Fetch" :
         mode === "legacy" ? "Intercepting · Legacy" : "Pass-through";
-      if (pauseBtn && state.breakpoints) {
-        const on = !!state.breakpoints.request;
-        pauseBtn.setAttribute("aria-pressed", String(on));
-        pauseBtn.textContent = on ? "Resume all" : "Pause all";
+      const bpOn = !!(state.breakpoints && state.breakpoints.request);
+      if (pauseBtn) {
+        pauseBtn.setAttribute("aria-pressed", String(bpOn));
+        pauseBtn.classList.toggle("is-on", bpOn);
       }
       const sbConn = document.querySelector("#sb-connection");
       if (sbConn) {
         const connText = document.querySelector("#connection-pill-text");
         sbConn.textContent = connText ? connText.textContent : "";
-        document.querySelector("#sb-mode").textContent = pill.textContent;
+        document.querySelector("#sb-mode").textContent = modeText;
         const rulesOn = (state.rules || []).filter((r) => r.enabled).length;
         document.querySelector("#sb-counts").textContent =
           (state.traffic || []).length + " requests · " + rulesOn + " rules on" +
           (paused ? " · " + paused + " paused" : "");
+        const sbBp = document.querySelector("#sb-breakpoints");
+        if (sbBp) {
+          sbBp.setAttribute("aria-pressed", String(bpOn));
+          sbBp.classList.toggle("is-on", bpOn);
+          sbBp.textContent = bpOn ? "Breakpoints on" : "Breakpoints off";
+        }
+        const sbLive = document.querySelector("#sb-live");
+        if (sbLive) {
+          const live = window.__cdpLiveTail !== false;
+          sbLive.classList.toggle("is-live", live);
+          sbLive.innerHTML = '<span class="rec-dot" aria-hidden="true"></span>' +
+            (live ? "Recording" : "Paused");
+        }
       }
       if (window.__cdpLiveTail && ui && ui.view === "traffic") {
         const scroller = document.querySelector(".traffic-scroll, #traffic-table-wrap");
