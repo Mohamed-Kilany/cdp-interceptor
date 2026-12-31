@@ -84,7 +84,10 @@ fn css_design_system_and_hidden_guard() {
     assert!(CSS.contains("@media(max-width:900px)"));
     assert!(CSS.contains("prefers-reduced-motion"));
     // Charles layer stays flat: no gradients/glow after the v0.9 marker.
-    let v09 = CSS.rsplit("v0.9 — Charles Proxy arrangement").next().unwrap_or("");
+    let v09 = CSS
+        .rsplit("v0.9 — Charles Proxy arrangement")
+        .next()
+        .unwrap_or("");
     assert!(
         !v09.contains("linear-gradient") && !v09.contains("radial-gradient"),
         "v0.9 layer must stay flat"
@@ -139,7 +142,10 @@ fn charles_structure_focused_other_hosts() {
     // Host selection shows a host overview; never label the simulator.
     assert!(JS.contains("aggregateOverview"));
     assert!(JS.contains("selectNode"));
-    assert!(JS.contains("/simulator/i"), "simulator label suppressed in chrome");
+    assert!(
+        JS.contains("/simulator/i"),
+        "simulator label suppressed in chrome"
+    );
     assert!(CSS.contains(".tree-row"));
     assert!(CSS.contains(".focus-star"));
     assert!(CSS.contains(".context-menu"));
@@ -148,12 +154,14 @@ fn charles_structure_focused_other_hosts() {
 #[test]
 fn charles_sequence_columns_and_inspector_tabs() {
     // Charles sequence columns, in order.
-    let cols = ["Code", "Method", "Host", "Path", "Start", "Duration", "Size", "Status"];
+    let cols = [
+        "Code", "Method", "Host", "Path", "Start", "Duration", "Size", "Status",
+    ];
     let mut at = 0;
     for col in cols {
-        let found = HTML[at..].find(&format!(">{col}<")).unwrap_or_else(|| {
-            panic!("sequence column {col} missing or out of order")
-        });
+        let found = HTML[at..]
+            .find(&format!(">{col}<"))
+            .unwrap_or_else(|| panic!("sequence column {col} missing or out of order"));
         at += found;
     }
     // Inspector: Overview | Request | Response | Summary, no big buttons.
@@ -163,8 +171,10 @@ fn charles_sequence_columns_and_inspector_tabs() {
             "missing inspector tab {tab}"
         );
     }
-    assert!(!HTML.contains("btn--primary btn--small\" id=\"detail-create-rule\""),
-        "big blue Create rule button gone");
+    assert!(
+        !HTML.contains("btn--primary btn--small\" id=\"detail-create-rule\""),
+        "big blue Create rule button gone"
+    );
     assert!(JS.contains("overviewTable"));
     assert!(JS.contains("statusText"));
     assert!(JS.contains("formatStart"));
