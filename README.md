@@ -11,7 +11,7 @@ Full, honest comparison with Charles Proxy and mitmproxy — including where the
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org/)
 [![Release](https://img.shields.io/github/v/release/Mohamed-Kilany/cdp-interceptor)](https://github.com/Mohamed-Kilany/cdp-interceptor/releases/latest)
 
-> **Status: v0.7.0 released, real-TV verified.** Verified end to end on an LG 2022 (webOS 4.6, Chrome 87 engine — legacy interception fallback) and a Samsung QA55Q60DAUXZN (Tizen 8.0): package-first install/launch, live traffic, rule interception, breakpoints, HAR export. Download: **[latest release](https://github.com/Mohamed-Kilany/cdp-interceptor/releases/latest)** · [v0.7.0 notes](docs/releases/v0.7.0.md). Please report what works (and what doesn't) on your TV — see [docs/compatibility.md](docs/compatibility.md).
+> **Status: v0.8.0 released, real-TV verified.** Verified end to end on an LG 2022 (webOS 4.6, Chrome 87 engine — legacy interception fallback) and a Samsung QA55Q60DAUXZN (Tizen 8.0): package-first install/launch, live traffic, rule interception, breakpoints, HAR export. Download: **[latest release](https://github.com/Mohamed-Kilany/cdp-interceptor/releases/latest)** · [v0.8.0 notes](docs/releases/v0.8.0.md). Please report what works (and what doesn't) on your TV — see [docs/compatibility.md](docs/compatibility.md).
 
 
 ---
